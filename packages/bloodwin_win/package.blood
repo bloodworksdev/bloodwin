@@ -6,6 +6,7 @@ Package {
     ffi: Ffi {
         symbols: [
             "bw_is_windows"
+            "bw_host_platform"
             "bw_http_get_text"
             "bw_http_download_file"
             "bw_sha256_file"

@@ -122,6 +122,18 @@ test "parse_binary_proof_mtimes decodes packed little-endian .NET ticks to Windo
     assert (try parse_binary_proof_mtimes(bad.view_of(), 1)).is_err()
 }
 
+test "archive_name_for and is_safe_https_url cover all platforms" {
+    let v = Version { major: 0, minor: 0, patch: 28 }
+    assert archive_name_for(.WindowsX64, v) == "blood-0.0.28-windows-x86_64.zip"
+    assert archive_name_for(.LinuxX64, v) == "blood-0.0.28-linux-x86_64.tar.gz"
+    assert archive_name_for(.LinuxArm64, v) == "blood-0.0.28-linux-arm64.tar.gz"
+    assert archive_name_for(.MacosArm64, v) == "blood-0.0.28-macos-arm64.tar.gz"
+    assert is_safe_https_url("https://github.com/anomalyco/blood/releases/download/v0.0.28/SHA256SUMS.txt")
+    assert !is_safe_https_url("http://github.com/anomalyco/blood")
+    assert !is_safe_https_url("https://example.com/bad path")
+    assert !is_safe_https_url("https://")
+}
+
 test "parse_cli_args covers all subcommands and rejects invalid flags" {
     assert parse_cli_args([])? is .Help
     assert parse_cli_args(["doctor"])? is .Doctor

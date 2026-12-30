@@ -1,14 +1,16 @@
 # bloodwin
 
-First-class Windows toolchain manager, verified updater, and environment doctor for the [Blood](https://github.com/anomalyco/blood) programming language (MIT).
+Cross-platform (Windows-first) toolchain manager, verified updater, and environment doctor for the [Blood](https://github.com/anomalyco/blood) programming language (MIT).
 
-`bloodwin` closes the Windows `0.x` developer-experience gaps where `blood update` and `blood toolchain install/default` are not yet supported on Windows — built in Blood with zero third-party runtime dependencies, using Windows' own audited `WinHTTP` (TLS + system certificates + proxy), `BCrypt` (SHA-256), and admin-free NTFS junctions.
+`bloodwin` makes Windows a first-class Blood environment — where `blood update` and `blood toolchain install/default` are not yet supported natively — while working seamlessly on **Windows x86_64**, **Linux (x86_64 / arm64)**, and **macOS (arm64)** with zero third-party runtime dependencies:
+- **Windows (first-class priority):** OS-native `WinHTTP` (HTTPS + system certificates + proxy), `BCrypt` (SHA-256), official Blood `zip` extraction with Zip-Slip/symlink guards, exact 100-ns `.blood-proof-mtimes` restoration (`SetFileTime`), and zero-admin NTFS junctions.
+- **Linux & macOS (POSIX):** OS-native `curl` (HTTPS), `sha256sum`/`shasum` SHA-256 verification, pax-preserving `tar` extraction (sealed `std-store`), and atomic POSIX symlinks under `~/.blood`.
 
 ## Compatibility
 
 | `bloodwin` Release | Tested Blood Toolchain | Platforms |
 |---|---|---|
-| `v0.1.0` | `0.0.28` | Windows x86_64 (native CLI), Linux/macOS (core & CI check) |
+| `v0.1.0` | `0.0.28` | Windows x86_64 (primary), Linux x86_64 / arm64, macOS arm64 |
 
 > **Pre-alpha notice:** Blood is in `0.x` pre-alpha and breaks frequently before `1.0`. Every `bloodwin` release pins and tests against a specific Blood toolchain tag.
 

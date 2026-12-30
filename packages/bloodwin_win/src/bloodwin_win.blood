@@ -34,6 +34,7 @@ pub enum LongPathsState {
 
 pub extern service NativeWin {
     fn is_windows() -> i32 = "bw_is_windows"
+    fn host_platform() -> i32 = "bw_host_platform"
     fn http_get_text(url: [u8], mut out: [u8], mut out_len: u64, mut status: u32) -> i32 = "bw_http_get_text"
     fn http_download_file(url: [u8], dest: [u8], mut status: u32, mut written: u64) -> i32 = "bw_http_download_file"
     fn sha256_file(path: [u8], mut out_hex: [u8]) -> i32 = "bw_sha256_file"
@@ -43,9 +44,10 @@ pub extern service NativeWin {
     fn read_junction_target(link: [u8], mut out: [u8], mut out_len: u64) -> i32 = "bw_read_junction_target"
 }
 
-/// High-level safe Windows OS operations service (swappable `.Live` vs `.Fake` layer).
+/// High-level safe OS operations service (Windows native WinHTTP/BCrypt/NTFS + POSIX atomic symlinks; swappable `.Live` vs `.FakeUnsupported`).
 pub service WinPlatform {
     fn is_windows() -> bool
+    fn host_platform_id() -> i32
     fn http_get_text(url: str, max_bytes: u64) -> HttpTextResponse fails { WinError }
     fn http_download_file(url: str, dest_path: str) -> DownloadReport fails { WinError }
     fn sha256_file(path: str) -> str fails { WinError }
@@ -71,6 +73,10 @@ priv fn map_code(rc: i32, status: u32) -> WinError {
 pub layer Live: WinPlatform needs { NativeWin } {
     fn is_windows() -> bool {
         NativeWin.is_windows() == 1
+    }
+
+    fn host_platform_id() -> i32 {
+        NativeWin.host_platform()
     }
 
     fn http_get_text(url: str, max_bytes: u64) -> HttpTextResponse fails { WinError } {
@@ -145,6 +151,7 @@ pub layer Live: WinPlatform needs { NativeWin } {
 /// Pure test double layer (no OS calls, no FFI).
 pub layer FakeUnsupported: WinPlatform {
     fn is_windows() -> bool { false }
+    fn host_platform_id() -> i32 { 0 }
     fn http_get_text(_url: str, _max_bytes: u64) -> HttpTextResponse fails { WinError } { fail .UnsupportedPlatform }
     fn http_download_file(_url: str, _dest_path: str) -> DownloadReport fails { WinError } { fail .UnsupportedPlatform }
     fn sha256_file(_path: str) -> str fails { WinError } { fail .UnsupportedPlatform }

@@ -18,6 +18,9 @@ jobs:
     with:
       run_linux: true
       run_macos: true
+      macos_runner: "macos-14"
       run_windows: true
       run_lint: true
-      run_vm_tests: false
+      run_vm_tests: true
+      vm_test_target: "bloodwin_core"
+      smoke_bin_entry: "bloodwin.main"

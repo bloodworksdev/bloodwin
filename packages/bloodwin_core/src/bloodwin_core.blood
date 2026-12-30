@@ -606,10 +606,56 @@ pub fn parse_binary_proof_mtimes(raw: [u8], expected_count: u64) -> Vec<u64> fai
     out
 }
 
+/// Supported Blood compiler host targets.
+@derive(Copy, Eq)
+pub enum HostPlatform {
+    WindowsX64
+    LinuxX64
+    LinuxArm64
+    MacosArm64
+    Unknown
+}
+
 /// Builds the official Windows release archive filename for version `v`.
 pub fn windows_archive_name(v: Version) -> str {
+    archive_name_for(.WindowsX64, v)
+}
+
+/// Builds the official Blood release archive filename for `platform` and `v`.
+pub fn archive_name_for(platform: HostPlatform, v: Version) -> str {
     let vs = format_version(v)
-    "blood-$vs-windows-x86_64.zip"
+    match platform {
+        .WindowsX64 => "blood-$vs-windows-x86_64.zip",
+        .LinuxX64 => "blood-$vs-linux-x86_64.tar.gz",
+        .LinuxArm64 => "blood-$vs-linux-arm64.tar.gz",
+        .MacosArm64 => "blood-$vs-macos-arm64.tar.gz",
+        .Unknown => "blood-$vs-unknown",
+    }
+}
+
+/// Returns the human-readable platform identifier.
+pub fn platform_label(platform: HostPlatform) -> str {
+    match platform {
+        .WindowsX64 => "windows-x86_64",
+        .LinuxX64 => "linux-x86_64",
+        .LinuxArm64 => "linux-arm64",
+        .MacosArm64 => "macos-arm64",
+        .Unknown => "unknown",
+    }
+}
+
+/// Validates that a URL uses strict `https://` with no control chars or whitespace.
+pub fn is_safe_https_url(url: str) -> bool {
+    if !url.starts_with("https://") || url.len() <= 8 {
+        return false
+    }
+    for i in 0..url.len() {
+        let b = url.byte(i)
+        if b <= 32u8 || b == 127u8 {
+            return false
+        }
+    }
+    true
 }
 
 /// Builds a GitHub release asset download URL for `repo` (`owner/repo`), `v`, and `asset`.

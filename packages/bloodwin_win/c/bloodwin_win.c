@@ -105,6 +105,11 @@ int32_t bw_is_windows(void) {
     return 1;
 }
 
+/* 1=windows-x86_64, 2=linux-x86_64, 3=linux-arm64, 4=macos-arm64, 0=unknown */
+int32_t bw_host_platform(void) {
+    return 1;
+}
+
 static int32_t bw_open_https_request(
     const wchar_t* wurl,
     HINTERNET* out_session,
@@ -657,7 +662,25 @@ int32_t bw_read_junction_target(
 
 #else
 
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/stat.h>
+#include <sys/utsname.h>
+#include <unistd.h>
+
 int32_t bw_is_windows(void) { return 0; }
+
+int32_t bw_host_platform(void) {
+    struct utsname u;
+    if (uname(&u) != 0) return 0;
+    if (strcmp(u.sysname, "Darwin") == 0 && strcmp(u.machine, "arm64") == 0) return 4;
+    if (strcmp(u.sysname, "Linux") == 0) {
+        if (strcmp(u.machine, "x86_64") == 0) return 2;
+        if (strcmp(u.machine, "aarch64") == 0 || strcmp(u.machine, "arm64") == 0) return 3;
+    }
+    return 0;
+}
 
 int32_t bw_http_get_text(const uint8_t* u, size_t ul, uint8_t* o, size_t oc, uint64_t* ol, uint32_t* s) {
     (void)u; (void)ul; (void)o; (void)oc;
@@ -685,15 +708,75 @@ int32_t bw_set_file_filetime(const uint8_t* p, size_t pl, uint64_t ft) {
 
 int32_t bw_check_long_paths_enabled(void) { return -1; }
 
+static char* bw_dup_cstr(const uint8_t* ptr, size_t len) {
+    if (!ptr && len > 0) return NULL;
+    for (size_t i = 0; i < len; ++i) {
+        if (ptr[i] == 0) return NULL;
+    }
+    char* out = (char*)malloc(len + 1);
+    if (!out) return NULL;
+    if (len > 0) memcpy(out, ptr, len);
+    out[len] = '\0';
+    return out;
+}
+
+/* POSIX equivalent of Windows NTFS junction: atomic symlink replace via temp link + rename(). */
 int32_t bw_create_junction(const uint8_t* l, size_t ll, const uint8_t* t, size_t tl) {
-    (void)l; (void)ll; (void)t; (void)tl;
-    return BW_ERR_UNSUPPORTED;
+    char* link = bw_dup_cstr(l, ll);
+    char* target = bw_dup_cstr(t, tl);
+    if (!link || !target) {
+        free(link);
+        free(target);
+        return BW_ERR_INVALID_ARG;
+    }
+
+    struct stat st;
+    if (lstat(link, &st) == 0 && !S_ISLNK(st.st_mode)) {
+        free(link);
+        free(target);
+        return BW_ERR_REPARSE;
+    }
+
+    size_t tmp_cap = ll + 48;
+    char* tmp_link = (char*)malloc(tmp_cap);
+    if (!tmp_link) {
+        free(link);
+        free(target);
+        return BW_ERR_FILE_IO;
+    }
+    snprintf(tmp_link, tmp_cap, "%s.tmp.%ld", link, (long)getpid());
+    unlink(tmp_link);
+
+    int32_t rc = BW_OK;
+    if (symlink(target, tmp_link) != 0) {
+        rc = BW_ERR_REPARSE;
+    } else if (rename(tmp_link, link) != 0) {
+        unlink(tmp_link);
+        rc = BW_ERR_REPARSE;
+    }
+
+    free(tmp_link);
+    free(link);
+    free(target);
+    return rc;
 }
 
 int32_t bw_read_junction_target(const uint8_t* l, size_t ll, uint8_t* o, size_t oc, uint64_t* ol) {
-    (void)l; (void)ll; (void)o; (void)oc;
-    if (ol) *ol = 0;
-    return BW_ERR_UNSUPPORTED;
+    if (!ol) return BW_ERR_INVALID_ARG;
+    *ol = 0;
+    char* link = bw_dup_cstr(l, ll);
+    if (!link) return BW_ERR_INVALID_ARG;
+
+    ssize_t n = readlink(link, (char*)o, oc);
+    int saved_err = errno;
+    free(link);
+    if (n < 0) {
+        if (saved_err == EINVAL || saved_err == ENOENT) return BW_ERR_NOT_REPARSE;
+        return BW_ERR_REPARSE;
+    }
+    if ((size_t)n >= oc) return BW_ERR_BUFFER_TOO_SMALL;
+    *ol = (uint64_t)n;
+    return BW_OK;
 }
 
 #endif

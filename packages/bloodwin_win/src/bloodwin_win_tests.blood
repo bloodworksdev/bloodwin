@@ -8,31 +8,14 @@ test "fake layer works deterministically without OS calls" {
     }
 }
 
-test "live windows bcrypt sha256, non-https rejection, mtime, and junction roundtrip" {
+test "live os link swap roundtrip works on Windows (NTFS junction) and POSIX (atomic symlink)" {
     provide { std.sys.Host, NativeWin, Live } {
-        if !WinPlatform.is_windows() {
-            // Non-Windows CI (Linux/macOS): verify clean UnsupportedPlatform errors
-            assert (try WinPlatform.sha256_file("x")).is_err()
-            return
-        }
+        assert WinPlatform.host_platform_id() >= 1
 
-        // 1. Plain http:// must be refused fail-closed
-        let non_https = try WinPlatform.http_get_text("http://example.com/", 1024)
-        assert non_https.is_err()
-
-        // 2. Real BCrypt SHA-256 against NIST known vector ("abc")
-        let tmp = std.r#test.TempDir.with_prefix("bloodwin-test-")?
+        let tmp = std.r#test.TempDir.with_prefix("bloodwin-link-")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let root = tmp.path()
-        let sample = std.path.join(root, "abc.txt")
-        std.sys.write_text(sample, "abc")?
-        let digest = WinPlatform.sha256_file(sample)?
-        assert digest == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
 
-        // 3. Real SetFileTime restoration (exact 100-ns FILETIME: 2025-01-01T00:00:00Z)
-        WinPlatform.set_file_filetime(sample, 133801632000000000u64)?
-
-        // 4. Real zero-admin NTFS junction create + read + replace
         let target_a = std.path.join(root, "v0.0.27")
         let target_b = std.path.join(root, "v0.0.28")
         let link = std.path.join(root, "current")
@@ -43,10 +26,35 @@ test "live windows bcrypt sha256, non-https rejection, mtime, and junction round
         let got_a = WinPlatform.read_junction_target(link)?
         assert got_a.ends_with("v0.0.27")
 
-        // Replacing an existing junction must succeed atomically without deleting target_a
+        // Replacing an existing link must succeed atomically without deleting target_a
         WinPlatform.create_junction(link, target_b)?
         let got_b = WinPlatform.read_junction_target(link)?
         assert got_b.ends_with("v0.0.28")
         assert std.sys.Fs.exists(target_a)?
+    }
+}
+
+test "live windows bcrypt sha256, non-https rejection, and 100ns filetime" {
+    provide { std.sys.Host, NativeWin, Live } {
+        if !WinPlatform.is_windows() {
+            assert (try WinPlatform.sha256_file("x")).is_err()
+            return
+        }
+
+        // 1. Plain http:// must be refused fail-closed
+        let non_https = try WinPlatform.http_get_text("http://example.com/", 1024)
+        assert non_https.is_err()
+
+        // 2. Real BCrypt SHA-256 against NIST known vector ("abc")
+        let tmp = std.r#test.TempDir.with_prefix("bloodwin-win-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let sample = std.path.join(root, "abc.txt")
+        std.sys.write_text(sample, "abc")?
+        let digest = WinPlatform.sha256_file(sample)?
+        assert digest == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+
+        // 3. Real SetFileTime restoration (exact 100-ns FILETIME: 2025-01-01T00:00:00Z)
+        WinPlatform.set_file_filetime(sample, 133801632000000000u64)?
     }
 }
