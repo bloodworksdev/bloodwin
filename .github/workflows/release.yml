@@ -4,6 +4,27 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build/backfill (e.g., v0.1.0)"
+        required: true
+        type: string
+      include_windows:
+        description: "Build Windows x86_64 archive"
+        required: false
+        type: boolean
+        default: true
+      include_linux:
+        description: "Build Linux x86_64 archive"
+        required: false
+        type: boolean
+        default: true
+      include_macos:
+        description: "Build macOS arm64 archive"
+        required: false
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -16,7 +37,10 @@ jobs:
     with:
       entry: "bloodwin.main"
       binary_name: "bloodwin"
-      include_windows: true
-      include_linux: true
-      include_macos: true
+      release_tag: ${{ inputs.tag || '' }}
+      include_windows: ${{ github.event_name != 'workflow_dispatch' || inputs.include_windows }}
+      include_linux: ${{ github.event_name != 'workflow_dispatch' || inputs.include_linux }}
+      # Temporarily false on tag push during GitHub Actions macOS arm64 runner incident (tracked in issue #4);
+      # re-enable once incident resolves and backfill v0.1.0 via workflow_dispatch.
+      include_macos: ${{ github.event_name == 'workflow_dispatch' && inputs.include_macos }}
       macos_runner: "macos-15"
