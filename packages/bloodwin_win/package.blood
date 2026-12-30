@@ -1,6 +1,6 @@
 Package {
     name: "bloodwin_win"
-    version: "0.1.0"
+    version: "0.2.0"
     caps: [.Fs, .Net, .Random]
     test_caps: [.Env, .Fs, .Net, .Random]
     deps: [

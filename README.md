@@ -10,6 +10,7 @@ Cross-platform (Windows-first) toolchain manager, verified updater, and environm
 
 | `bloodwin` Release | Tested Blood Toolchain | Platforms |
 |---|---|---|
+| `v0.2.0` | `0.0.28` | Windows x86_64 (primary), Linux x86_64 / arm64, macOS arm64 |
 | `v0.1.0` | `0.0.28` | Windows x86_64 (primary), Linux x86_64 / arm64, macOS arm64 |
 
 > **Pre-alpha notice:** Blood is in `0.x` pre-alpha and breaks frequently before `1.0`. Every `bloodwin` release pins and tests against a specific Blood toolchain tag.
@@ -49,13 +50,13 @@ Each Windows OS package isolates its own minimal capabilities and tiny Windows S
 
 ```sh
 # OS-native Windows CNG hashing / HMAC / CSPRNG (zero .Net capability)
-blood pkg add github:bloodworksdev/bloodwin@main --path packages/bloodwin_bcrypt --caps Fs,Random --allow-ffi
+blood pkg add github:bloodworksdev/bloodwin@v0.2.0 --path packages/bloodwin_bcrypt --caps Fs,Random --allow-ffi
 
 # OS-native Windows WinHTTP HTTPS-only client (system certs + corporate proxy, caps: [.Net] only)
-blood pkg add github:bloodworksdev/bloodwin@main --path packages/bloodwin_http --caps Net --allow-ffi
+blood pkg add github:bloodworksdev/bloodwin@v0.2.0 --path packages/bloodwin_http --caps Net --allow-ffi
 
 # Reusable Windows/NTFS regression test fixtures & contracts (add to test_deps)
-blood pkg add github:bloodworksdev/bloodwin@main --path packages/bloodwin_ntfs --test --caps Fs --allow-ffi
+blood pkg add github:bloodworksdev/bloodwin@v0.2.0 --path packages/bloodwin_ntfs --test --caps Fs --allow-ffi
 ```
 
 ## Building from Source (Windows)
@@ -76,8 +77,8 @@ Tracked publicly on the [bloodworksdev Roadmap](https://github.com/orgs/bloodwor
 
 - `[WIN-01]` (`v0.1.0`, shipped): Cross-platform (Windows-first) toolchain manager, project pinning, verified updater, and `doctor` CLI
 - `[WIN-02]` (`v0.1.0`, shipped): Cross-platform `bloodwin rewrite` migration assistant reading official `to-*.blood` rules
-- `[WIN-04]` (`v0.1.0` follow-up): Backfill `macos-arm64` release archive and re-enable macOS tag releases once GitHub Actions macOS runner incident resolves
-- `[WIN-03]` (shipped on `main`): Reusable Windows/NTFS regression test suite (`bloodwin_ntfs`) and standalone OS-native `bloodwin_bcrypt` + `bloodwin_http` packages
+- `[WIN-04]` (`v0.1.0`, shipped): Backfilled `macos-arm64` archive and re-enabled macOS arm64 tag releases
+- `[WIN-03]` (`v0.2.0`, shipped): Reusable Windows/NTFS regression test suite (`bloodwin_ntfs`) and standalone OS-native `bloodwin_bcrypt` + `bloodwin_http` packages
 
 ## License
 

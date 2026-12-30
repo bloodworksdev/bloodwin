@@ -266,7 +266,7 @@ int32_t bwh_open(
     }
     free(wurl);
 
-    const wchar_t* effective_ua = wua ? wua : L"bloodwin_http/0.1.0 (+https://github.com/bloodworksdev/bloodwin)";
+    const wchar_t* effective_ua = wua ? wua : L"bloodwin_http/0.2.0 (+https://github.com/bloodworksdev/bloodwin)";
     HINTERNET hSession = WinHttpOpen(
         effective_ua,
         WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,

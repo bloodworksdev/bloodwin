@@ -1,6 +1,6 @@
 Package {
     name: "bloodwin_http"
-    version: "0.1.0"
+    version: "0.2.0"
     caps: [.Net]
     test_caps: [.Env, .Fs, .Net]
     ffi: Ffi {

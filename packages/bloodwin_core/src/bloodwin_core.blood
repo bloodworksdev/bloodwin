@@ -48,7 +48,7 @@ pub enum CliAction {
 }
 
 pub const DEFAULT_TOOLCHAIN_REPO: str = "anomalyco/blood"
-pub const BLOODWIN_VERSION: str = "0.1.0"
+pub const BLOODWIN_VERSION: str = "0.2.0"
 
 /// Strips an optional UTF-8 BOM (`0xEF 0xBB 0xBF`) from text.
 pub fn strip_utf8_bom(text: str) -> str {

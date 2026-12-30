@@ -1,7 +1,7 @@
 namespace bloodwin_http
 
 pub const DEFAULT_MAX_RESPONSE_BYTES: u64 = 1048576u64
-pub const DEFAULT_USER_AGENT: str = "bloodwin_http/0.1.0 (+https://github.com/bloodworksdev/bloodwin)"
+pub const DEFAULT_USER_AGENT: str = "bloodwin_http/0.2.0 (+https://github.com/bloodworksdev/bloodwin)"
 
 @derive(Copy, Eq)
 pub enum Error {
