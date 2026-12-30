@@ -56,9 +56,10 @@ blood build bloodwin.main --release -o dist\bloodwin.exe
 
 Tracked publicly on the [bloodworksdev Roadmap](https://github.com/orgs/bloodworksdev/projects/1):
 
-- `[WIN-01]` (`v0.1.0`): Toolchain manager, project pinning, verified updater, and `doctor` CLI
-- `[WIN-02]` (`v0.2.0`): Windows-native migration assistant reading official `to-*.blood` rules
-- `[WIN-03]`: Windows/NTFS regression test suite and reusable OS-native packages
+- `[WIN-01]` (`v0.1.0`, shipped): Cross-platform (Windows-first) toolchain manager, project pinning, verified updater, and `doctor` CLI
+- `[WIN-02]` (`v0.1.0`, shipped): Cross-platform `bloodwin rewrite` migration assistant reading official `to-*.blood` rules
+- `[WIN-04]` (`v0.1.0` follow-up): Backfill `macos-arm64` release archive and re-enable macOS tag releases once GitHub Actions macOS runner incident resolves
+- `[WIN-03]` (upcoming): Windows/NTFS regression test suite and reusable OS-native packages
 
 ## License
 
