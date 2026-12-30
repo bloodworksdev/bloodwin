@@ -1,0 +1,24 @@
+Package {
+    name: "bloodwin_win"
+    version: "0.1.0"
+    caps: [.Fs, .Net]
+    test_caps: [.Env, .Fs, .Net]
+    ffi: Ffi {
+        symbols: [
+            "bw_is_windows"
+            "bw_http_get_text"
+            "bw_http_download_file"
+            "bw_sha256_file"
+            "bw_set_file_filetime"
+            "bw_check_long_paths_enabled"
+            "bw_create_junction"
+            "bw_read_junction_target"
+        ]
+        common: Link {
+            c_sources: ["c/bloodwin_win.c"]
+        }
+        windows: Link {
+            libs: ["winhttp", "bcrypt", "advapi32", "kernel32"]
+        }
+    }
+}

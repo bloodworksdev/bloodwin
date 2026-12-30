@@ -1,0 +1,16 @@
+name: Release Windows Binary
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    uses: bloodworksdev/.github/.github/workflows/blood-release-windows.yml@main
+    with:
+      entry: "bloodwin.main"
+      binary_name: "bloodwin"

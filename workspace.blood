@@ -1,0 +1,8 @@
+Workspace {
+    toolchain: "0.0.28"
+    members: [
+        "packages/bloodwin_core"
+        "packages/bloodwin_win"
+        "apps/bloodwin"
+    ]
+}

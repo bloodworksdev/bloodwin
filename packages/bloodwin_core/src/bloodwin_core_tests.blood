@@ -1,0 +1,154 @@
+namespace bloodwin_core
+
+test "parse_version valid and v-prefixed" {
+    let a = parse_version("0.0.28")?
+    assert a == Version { major: 0, minor: 0, patch: 28 }
+    let b = parse_version("v1.2.3")?
+    assert b == Version { major: 1, minor: 2, patch: 3 }
+    assert compare_version(a, b) == -1i8
+    assert compare_version(b, a) == 1i8
+    assert compare_version(a, a) == 0i8
+    assert format_version(a) == "0.0.28"
+}
+
+test "parse_version rejects malformed inputs" {
+    let bad1 = try parse_version("0.0.028")
+    assert bad1.is_err()
+    let bad2 = try parse_version("0.0")
+    assert bad2.is_err()
+    let bad3 = try parse_version("0.0.28-beta")
+    assert bad3.is_err()
+    let bad4 = try parse_version("")
+    assert bad4.is_err()
+}
+
+test "parse_toolchain_pin handles comments, nested blocks, CRLF, and BOM" {
+    let src = "\u{feff}// toolchain: \"9.9.9\"\r\nWorkspace {\r\n    // toolchain: \"8.8.8\"\r\n    toolchain: \"0.0.28\"\r\n    members: [\"packages/*\"]\r\n    nested: { toolchain: \"7.7.7\" }\r\n}\r\n"
+    let pin = parse_toolchain_pin(src)?
+    if pin is .Some(v) {
+        assert v == Version { major: 0, minor: 0, patch: 28 }
+    } else {
+        assert false
+    }
+}
+
+test "parse_toolchain_pin rejects duplicate pins" {
+    let src = "Workspace {\n    toolchain: \"0.0.27\"\n    toolchain: \"0.0.28\"\n}\n"
+    let r = try parse_toolchain_pin(src)
+    assert r.is_err()
+}
+
+test "set_toolchain_pin updates existing and inserts missing" {
+    let existing = "Workspace {\n    // keep comment\n    toolchain: \"0.0.27\"\n    members: [\"app\"]\n}\n"
+    let updated = set_toolchain_pin(existing, Version { major: 0, minor: 0, patch: 28 })?
+    assert updated.contains("// keep comment")
+    assert updated.contains("toolchain: \"0.0.28\"")
+    assert !updated.contains("0.0.27")
+
+    let missing = "Package {\n    name: \"demo\"\n}\n"
+    let inserted = set_toolchain_pin(missing, Version { major: 0, minor: 0, patch: 28 })?
+    let reparsed = parse_toolchain_pin(inserted)?
+    if reparsed is .Some(v) {
+        assert v == Version { major: 0, minor: 0, patch: 28 }
+    } else {
+        assert false
+    }
+}
+
+test "parse_sha256_sums handles standard and binary star formats plus CRLF" {
+    let sums = "096AB95093B94792736121437F43F5EED7A240D14030196C126DB79DD1F6AA0B  blood-0.0.28-windows-x86_64.zip\r\n34c3cd5235948ec4c146a093ac40543cc0b104efbae07a57be6a61ce447ed544 *UPGRADE.md\r\n"
+    let entries = parse_sha256_sums(sums)?
+    assert entries.len() == 2
+    let found = find_checksum(entries, "blood-0.0.28-windows-x86_64.zip")
+    if found is .Some(h) {
+        assert h == "096ab95093b94792736121437f43f5eed7a240d14030196c126db79dd1f6aa0b"
+    } else {
+        assert false
+    }
+    let upg = find_checksum(entries, "UPGRADE.md")
+    assert upg.is_some()
+}
+
+test "parse_sha256_sums rejects corrupted digest" {
+    let bad = "096ab950  blood-0.0.28-windows-x86_64.zip\n"
+    let r = try parse_sha256_sums(bad)
+    assert r.is_err()
+}
+
+test "parse_github_release_tag parses valid JSON and rejects HTML" {
+    let ok_json = "{\"tag_name\":\"v0.0.28\",\"name\":\"v0.0.28\"}"
+    let v = parse_github_release_tag(ok_json)?
+    assert v == Version { major: 0, minor: 0, patch: 28 }
+
+    let html_err = "<html><body>502 Bad Gateway</body></html>"
+    let bad = try parse_github_release_tag(html_err)
+    assert bad.is_err()
+}
+
+test "validate_archive_rel_path blocks zip-slip, drive paths, and reserved names" {
+    let good = validate_archive_rel_path("share\\blood\\std-store\\sysroot.k2")?
+    assert good == "share/blood/std-store/sysroot.k2"
+
+    assert (try validate_archive_rel_path("../evil.exe")).is_err()
+    assert (try validate_archive_rel_path("bin/../../evil.exe")).is_err()
+    assert (try validate_archive_rel_path("/etc/passwd")).is_err()
+    assert (try validate_archive_rel_path("C:\\Windows\\evil.dll")).is_err()
+    assert (try validate_archive_rel_path("share/CON.txt")).is_err()
+    assert (try validate_archive_rel_path("share/nul")).is_err()
+    assert (try validate_archive_rel_path("share/trailing.")).is_err()
+    assert is_zip_symlink(768u16, 2684354560u32) // Unix 0o120000 << 16
+    assert !is_zip_symlink(768u16, 2175008768u32) // Unix 0o100644 << 16
+}
+
+test "parse_binary_proof_mtimes decodes packed little-endian .NET ticks to Windows FILETIME" {
+    assert is_k2_proof_rel_path("share/blood/std-store/k2-std/096ab950/proofs/std.proof")
+    assert !is_k2_proof_rel_path("share/blood/std-store/sysroot.k2")
+    assert !is_k2_proof_rel_path("share/blood/std-store/k2-std/not-hex!/proofs/a")
+
+    // Encode 2 timestamps: 1601-01-01 + 1000 ticks, and 1601-01-01 + 2000 ticks
+    let buf = std.bytes.Bytes.new()
+    buf.push_u64_le(DOTNET_TO_FILETIME_TICKS + 1000u64)
+    buf.push_u64_le(DOTNET_TO_FILETIME_TICKS + 2000u64)
+    let fts = parse_binary_proof_mtimes(buf.view_of(), 2)?
+    assert fts.len() == 2
+    assert fts[0] == 1000u64
+    assert fts[1] == 2000u64
+
+    // Reject count mismatch
+    assert (try parse_binary_proof_mtimes(buf.view_of(), 3)).is_err()
+    // Reject ticks before 1601-01-01
+    let bad = std.bytes.Bytes.new()
+    bad.push_u64_le(42u64)
+    assert (try parse_binary_proof_mtimes(bad.view_of(), 1)).is_err()
+}
+
+test "parse_cli_args covers all subcommands and rejects invalid flags" {
+    assert parse_cli_args([])? is .Help
+    assert parse_cli_args(["doctor"])? is .Doctor
+    assert parse_cli_args(["list"])? is .List
+    assert parse_cli_args(["which"])? is .Which
+    let upd = parse_cli_args(["update", "--check", "--repo", "anomalyco/blood"])?
+    if upd is .Update { check_only, repo } {
+        assert check_only
+        assert repo == "anomalyco/blood"
+    } else {
+        assert false
+    }
+    let inst = parse_cli_args(["install", "0.0.28", "--force"])?
+    if inst is .Install { target, repo, force } {
+        assert target == "0.0.28"
+        assert repo == "anomalyco/blood"
+        assert force
+    } else {
+        assert false
+    }
+    let u = parse_cli_args(["use", "v0.0.28", "--global"])?
+    if u is .Use { version, global_default } {
+        assert version == "0.0.28"
+        assert global_default
+    } else {
+        assert false
+    }
+    assert (try parse_cli_args(["install", "0.0.28", "--repo", "../bad"])).is_err()
+    assert (try parse_cli_args(["unknown"])).is_err()
+}

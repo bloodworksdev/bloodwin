@@ -1,0 +1,738 @@
+namespace bloodwin_core
+
+/// Semantic version triple `X.Y.Z` used by Blood compiler releases.
+@derive(Copy, Eq)
+pub struct Version {
+    pub major: u64
+    pub minor: u64
+    pub patch: u64
+}
+
+pub enum ParseError {
+    Empty
+    InvalidVersion { raw: str }
+    DuplicateToolchainPin
+    InvalidSha256Sums { line: u64 }
+    InvalidReleaseJson
+    UnsafeArchivePath { path: str, reason: str }
+    InvalidProofMtime { line: u64 }
+    InvalidRepo { raw: str }
+    InvalidCliArgs { message: str }
+}
+
+pub struct ChecksumEntry {
+    pub sha256: str
+    pub filename: str
+}
+
+pub enum CliAction {
+    Help
+    ShowVersion
+    Doctor
+    List
+    Which
+    Update { check_only: bool, repo: str }
+    Install { target: str, repo: str, force: bool }
+    Use { version: str, global_default: bool }
+    Run { passthrough: Vec<str> }
+}
+
+pub const DEFAULT_TOOLCHAIN_REPO: str = "anomalyco/blood"
+pub const BLOODWIN_VERSION: str = "0.1.0"
+
+/// Strips an optional UTF-8 BOM (`0xEF 0xBB 0xBF`) from text.
+pub fn strip_utf8_bom(text: str) -> str {
+    if text.len() >= 3 && text.byte(0) == 239u8 && text.byte(1) == 187u8 && text.byte(2) == 191u8 {
+        return text[3..text.len()].clone()
+    }
+    text.clone()
+}
+
+/// Formats `Version` as canonical `X.Y.Z`.
+pub fn format_version(v: Version) -> str {
+    "${v.major}.${v.minor}.${v.patch}"
+}
+
+/// Parses `X.Y.Z` (or `vX.Y.Z`) strictly into `Version`.
+pub fn parse_version(raw: str) -> Version fails { ParseError } {
+    let trimmed = raw.trim()
+    let body = if trimmed.starts_with("v") || trimmed.starts_with("V") {
+        trimmed[1..trimmed.len()].clone()
+    } else {
+        trimmed
+    }
+    if body.is_empty() {
+        fail ParseError.InvalidVersion { raw: raw.clone() }
+    }
+    let parts = body.split(".")
+    if parts.len() != 3 {
+        fail ParseError.InvalidVersion { raw: raw.clone() }
+    }
+    let maj = parse_decimal_part(parts[0], raw)?
+    let min = parse_decimal_part(parts[1], raw)?
+    let pat = parse_decimal_part(parts[2], raw)?
+    Version { major: maj, minor: min, patch: pat }
+}
+
+priv fn parse_decimal_part(seg: str, full_raw: str) -> u64 fails { ParseError } {
+    if seg.is_empty() {
+        fail ParseError.InvalidVersion { raw: full_raw.clone() }
+    }
+    if seg.len() > 1 && seg.byte(0) == 48u8 {
+        fail ParseError.InvalidVersion { raw: full_raw.clone() }
+    }
+    for i in 0..seg.len() {
+        let b = seg.byte(i)
+        if b < 48u8 || b > 57u8 {
+            fail ParseError.InvalidVersion { raw: full_raw.clone() }
+        }
+    }
+    std.num.parse_u64(seg) catch {
+        std.Malformed { .. } => fail ParseError.InvalidVersion { raw: full_raw.clone() },
+        std.Overflow { .. } => fail ParseError.InvalidVersion { raw: full_raw.clone() },
+    }
+}
+
+/// Compares two `Version`s: `-1` if `a < b`, `0` if equal, `1` if `a > b`.
+pub fn compare_version(a: Version, b: Version) -> i8 {
+    if a.major != b.major {
+        return if a.major < b.major { -1i8 } else { 1i8 }
+    }
+    if a.minor != b.minor {
+        return if a.minor < b.minor { -1i8 } else { 1i8 }
+    }
+    if a.patch != b.patch {
+        return if a.patch < b.patch { -1i8 } else { 1i8 }
+    }
+    0i8
+}
+
+/// Validates a GitHub `owner/repo` slug strictly (no whitespace, path traversal, or query chars).
+pub fn validate_repo_slug(repo: str) -> str fails { ParseError } {
+    let s = repo.trim()
+    let parts = s.split("/")
+    if parts.len() != 2 {
+        fail ParseError.InvalidRepo { raw: repo.clone() }
+    }
+    if parts[0].is_empty() || parts[1].is_empty() {
+        fail ParseError.InvalidRepo { raw: repo.clone() }
+    }
+    if parts[0] == "." || parts[0] == ".." || parts[1] == "." || parts[1] == ".." {
+        fail ParseError.InvalidRepo { raw: repo.clone() }
+    }
+    if !is_safe_repo_segment(parts[0]) || !is_safe_repo_segment(parts[1]) {
+        fail ParseError.InvalidRepo { raw: repo.clone() }
+    }
+    s
+}
+
+priv fn is_safe_repo_segment(seg: str) -> bool {
+    for i in 0..seg.len() {
+        let b = seg.byte(i)
+        let ok = (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || (b >= 48u8 && b <= 57u8)
+            || b == 45u8
+            || b == 95u8
+            || b == 46u8
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Extracts root-level `toolchain: "X.Y.Z"` from `workspace.blood` or `package.blood`.
+/// Ignores `//` line comments and string contents; fails on duplicate `toolchain:` keys.
+pub fn parse_toolchain_pin(manifest_text: str) -> Option<Version> fails { ParseError } {
+    let clean = strip_utf8_bom(manifest_text)
+    let len = clean.len()
+    let i: u64 = 0
+    let depth: i64 = 0
+    let state: u8 = 0 // 0=idle, 1=saw toolchain ident, 2=saw colon
+    let found: Option<str> = .None
+    let count: u64 = 0
+
+    while i < len {
+        let b = clean.byte(i)
+        let nxt: u8 = if i + 1 < len { clean.byte(i + 1) } else { 0u8 }
+
+        // Skip `//` line comments
+        if b == 47u8 && nxt == 47u8 {
+            while i < len && clean.byte(i) != 10u8 {
+                i += 1
+            }
+            continue
+        }
+
+        // String literal
+        if b == 34u8 {
+            i += 1
+            let val = std.bytes.Bytes.new()
+            let closed = false
+            while i < len {
+                let sc = clean.byte(i)
+                if sc == 92u8 && i + 1 < len {
+                    val.push_byte(clean.byte(i + 1))
+                    i += 2
+                    continue
+                }
+                if sc == 34u8 {
+                    closed = true
+                    i += 1
+                    break
+                }
+                val.push_byte(sc)
+                i += 1
+            }
+            if !closed {
+                fail ParseError.InvalidVersion { raw: "<unterminated string>" }
+            }
+            if depth == 1 && state == 2 {
+                let s = val.to_str() catch {
+                    std.Malformed { .. } => fail ParseError.InvalidVersion { raw: "<non-utf8>" },
+                }
+                count += 1
+                if count > 1 {
+                    fail ParseError.DuplicateToolchainPin
+                }
+                found = .Some(s)
+            }
+            state = 0
+            continue
+        }
+
+        // Identifier token
+        if is_ident_byte(b) {
+            let start = i
+            while i < len && is_ident_byte(clean.byte(i)) {
+                i += 1
+            }
+            if depth == 1 {
+                let tok = clean[start..i]
+                if state == 2 {
+                    count += 1
+                    if count > 1 {
+                        fail ParseError.DuplicateToolchainPin
+                    }
+                    fail ParseError.InvalidVersion { raw: tok.clone() }
+                }
+                if tok == "toolchain" {
+                    state = 1
+                } else {
+                    state = 0
+                }
+            }
+            continue
+        }
+
+        if b == 123u8 { // '{'
+            if depth == 1 && state == 2 {
+                fail ParseError.InvalidVersion { raw: "{" }
+            }
+            depth += 1
+            state = 0
+        } else if b == 125u8 { // '}'
+            if depth == 1 && state == 2 {
+                fail ParseError.InvalidVersion { raw: "}" }
+            }
+            depth -= 1
+            state = 0
+        } else if b == 58u8 { // ':'
+            if depth == 1 && state == 1 {
+                state = 2
+            } else if depth == 1 {
+                state = 0
+            }
+        } else if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            // whitespace keeps state
+        } else {
+            if depth == 1 && state == 2 {
+                fail ParseError.InvalidVersion { raw: "<unexpected token>" }
+            }
+            state = 0
+        }
+        i += 1
+    }
+
+    if found is .Some(raw_ver) {
+        let parsed = parse_version(raw_ver)?
+        return .Some(parsed)
+    }
+    .None
+}
+
+/// Updates or inserts a root-level `toolchain: "X.Y.Z"` pin in `workspace.blood` or `package.blood`.
+/// Preserves existing comments and normalizes output to LF.
+pub fn set_toolchain_pin(manifest_text: str, version: Version) -> str fails { ParseError } {
+    // Validate existing manifest has no duplicate/corrupt toolchain pin first
+    let _existing = parse_toolchain_pin(manifest_text)?
+    let clean = strip_utf8_bom(manifest_text).replace("\r\n", "\n")
+    let ver_str = format_version(version)
+    let len = clean.len()
+    let i: u64 = 0
+    let depth: i64 = 0
+    let state: u8 = 0
+    let open_brace_idx: Option<u64> = .None
+
+    while i < len {
+        let b = clean.byte(i)
+        let nxt: u8 = if i + 1 < len { clean.byte(i + 1) } else { 0u8 }
+
+        if b == 47u8 && nxt == 47u8 {
+            while i < len && clean.byte(i) != 10u8 {
+                i += 1
+            }
+            continue
+        }
+
+        if b == 34u8 {
+            let quote_start = i
+            i += 1
+            while i < len {
+                let sc = clean.byte(i)
+                if sc == 92u8 && i + 1 < len {
+                    i += 2
+                    continue
+                }
+                if sc == 34u8 {
+                    i += 1
+                    break
+                }
+                i += 1
+            }
+            let quote_end = i
+            if depth == 1 && state == 2 {
+                let out = std.bytes.Bytes.new()
+                out.push_str(clean[0..quote_start])
+                out.push_str("\"$ver_str\"")
+                out.push_str(clean[quote_end..len])
+                return out.to_str() catch {
+                    std.Malformed { .. } => fail ParseError.InvalidVersion { raw: ver_str },
+                }
+            }
+            state = 0
+            continue
+        }
+
+        if is_ident_byte(b) {
+            let start = i
+            while i < len && is_ident_byte(clean.byte(i)) {
+                i += 1
+            }
+            if depth == 1 {
+                let tok = clean[start..i]
+                if tok == "toolchain" {
+                    state = 1
+                } else {
+                    state = 0
+                }
+            }
+            continue
+        }
+
+        if b == 123u8 {
+            if depth == 0 && open_brace_idx.is_none() {
+                open_brace_idx = .Some(i)
+            }
+            depth += 1
+            state = 0
+        } else if b == 125u8 {
+            depth -= 1
+            state = 0
+        } else if b == 58u8 {
+            if depth == 1 && state == 1 {
+                state = 2
+            } else if depth == 1 {
+                state = 0
+            }
+        } else if b != 32u8 && b != 9u8 && b != 10u8 && b != 13u8 {
+            state = 0
+        }
+        i += 1
+    }
+
+    // No existing toolchain field: insert right after the first `{`
+    if open_brace_idx is .Some(pos) {
+        let out = std.bytes.Bytes.new()
+        out.push_str(clean[0..pos + 1])
+        out.push_str("\n    toolchain: \"$ver_str\"")
+        out.push_str(clean[pos + 1..len])
+        return out.to_str() catch {
+            std.Malformed { .. } => fail ParseError.InvalidVersion { raw: ver_str },
+        }
+    }
+    fail ParseError.Empty
+}
+
+priv fn is_ident_byte(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+        || (b >= 48u8 && b <= 57u8)
+        || b == 95u8
+}
+
+/// Parses a `SHA256SUMS.txt` file into validated lowercase 64-hex entries.
+pub fn parse_sha256_sums(text: str) -> Vec<ChecksumEntry> fails { ParseError } {
+    let clean = strip_utf8_bom(text).replace("\r\n", "\n")
+    let lines = clean.lines()
+    let entries: Vec<ChecksumEntry> = []
+    for idx in 0..lines.len() {
+        let raw_line = lines[idx].trim()
+        if raw_line.is_empty() || raw_line.starts_with("#") {
+            continue
+        }
+        if raw_line.len() < 66 {
+            fail ParseError.InvalidSha256Sums { line: idx + 1 }
+        }
+        let hex_part = raw_line[0..64].clone()
+        if !is_hex_64(hex_part) {
+            fail ParseError.InvalidSha256Sums { line: idx + 1 }
+        }
+        let rest_raw = raw_line[64..raw_line.len()].clone()
+        if !rest_raw.starts_with(" ") && !rest_raw.starts_with("\t") {
+            fail ParseError.InvalidSha256Sums { line: idx + 1 }
+        }
+        let fname = rest_raw.trim()
+        if fname.starts_with("*") {
+            fname = fname[1..fname.len()].clone().trim()
+        }
+        if fname.is_empty() {
+            fail ParseError.InvalidSha256Sums { line: idx + 1 }
+        }
+        entries.push(ChecksumEntry {
+            sha256: std.text.ascii_lower_str(hex_part),
+            filename: fname,
+        })
+    }
+    entries
+}
+
+/// Looks up the expected lowercase SHA-256 hex digest for `filename`.
+pub fn find_checksum(entries: [ChecksumEntry], filename: str) -> Option<str> {
+    for i in 0..entries.len() {
+        if entries[i].filename == filename {
+            return .Some(entries[i].sha256.clone())
+        }
+    }
+    .None
+}
+
+/// Checks that a string is strictly 64 ASCII hex characters.
+pub fn is_hex_64(s: str) -> bool {
+    if s.len() != 64 {
+        return false
+    }
+    for i in 0..64 {
+        let b = s.byte(i)
+        let ok = (b >= 48u8 && b <= 57u8)
+            || (b >= 65u8 && b <= 70u8)
+            || (b >= 97u8 && b <= 102u8)
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Extracts and validates `tag_name` (`vX.Y.Z`) from a GitHub Releases API JSON payload.
+pub fn parse_github_release_tag(json_text: str) -> Version fails { ParseError } {
+    let clean = strip_utf8_bom(json_text)
+    let cur = std.json.Cursor.new(clean)
+    let tag_cur = cur.field("tag_name") catch {
+        std.json.Bad { .. } => fail ParseError.InvalidReleaseJson,
+    }
+    let tag = tag_cur.as_str() catch {
+        std.json.Bad { .. } => fail ParseError.InvalidReleaseJson,
+    }
+    parse_version(tag)?
+}
+
+/// Returns true if a ZIP entry encodes a Unix symlink (`S_IFLNK == 0o120000`) in `external_attrs`.
+pub fn is_zip_symlink(version_made_by: u16, external_attrs: u32) -> bool {
+    let host_os = version_made_by >> 8u16
+    if host_os == 3u16 || host_os == 19u16 {
+        let unix_mode = (external_attrs >> 16u32) & 61440u32 // 0o170000
+        return unix_mode == 40960u32 // 0o120000
+    }
+    false
+}
+
+/// Validates a relative archive path against Zip-Slip, drive letters, NUL bytes, and Windows reserved names.
+/// Returns a normalized forward-slash relative path (or empty string for directory markers stripped).
+pub fn validate_archive_rel_path(raw_path: str) -> str fails { ParseError } {
+    if raw_path.is_empty() {
+        fail ParseError.UnsafeArchivePath { path: raw_path.clone(), reason: "empty path" }
+    }
+    for i in 0..raw_path.len() {
+        let b = raw_path.byte(i)
+        if b == 0u8 || b < 32u8 {
+            fail ParseError.UnsafeArchivePath { path: raw_path.clone(), reason: "control character" }
+        }
+    }
+    let norm = raw_path.replace("\\", "/")
+    if norm.starts_with("/") {
+        fail ParseError.UnsafeArchivePath { path: raw_path.clone(), reason: "absolute path" }
+    }
+    if norm.len() >= 2 && norm.byte(1) == 58u8 {
+        fail ParseError.UnsafeArchivePath { path: raw_path.clone(), reason: "drive prefix" }
+    }
+    let parts = norm.split("/")
+    let clean_parts: Vec<str> = []
+    for i in 0..parts.len() {
+        let seg = parts[i]
+        if seg.is_empty() {
+            continue
+        }
+        if seg == "." || seg == ".." {
+            fail ParseError.UnsafeArchivePath { path: raw_path.clone(), reason: "dot traversal segment" }
+        }
+        if seg.contains(":") {
+            fail ParseError.UnsafeArchivePath { path: raw_path.clone(), reason: "colon in segment" }
+        }
+        if is_windows_reserved_name(seg) {
+            fail ParseError.UnsafeArchivePath { path: raw_path.clone(), reason: "reserved windows device name" }
+        }
+        if seg.ends_with(" ") || seg.ends_with(".") {
+            fail ParseError.UnsafeArchivePath { path: raw_path.clone(), reason: "trailing dot or space" }
+        }
+        clean_parts.push(seg.clone())
+    }
+    if clean_parts.is_empty() {
+        fail ParseError.UnsafeArchivePath { path: raw_path.clone(), reason: "no path segments" }
+    }
+    std.text.join(clean_parts, "/")
+}
+
+priv fn is_windows_reserved_name(seg: str) -> bool {
+    let base = match seg.find(".") catch { NotFound => seg.len() } {
+        idx => seg[0..idx].clone(),
+    }
+    let upper = ascii_upper_str(base)
+    upper == "CON"
+        || upper == "PRN"
+        || upper == "AUX"
+        || upper == "NUL"
+        || upper == "COM1"
+        || upper == "COM2"
+        || upper == "COM3"
+        || upper == "COM4"
+        || upper == "COM5"
+        || upper == "COM6"
+        || upper == "COM7"
+        || upper == "COM8"
+        || upper == "COM9"
+        || upper == "LPT1"
+        || upper == "LPT2"
+        || upper == "LPT3"
+        || upper == "LPT4"
+        || upper == "LPT5"
+        || upper == "LPT6"
+        || upper == "LPT7"
+        || upper == "LPT8"
+        || upper == "LPT9"
+}
+
+priv fn ascii_upper_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 97u8 && b <= 122u8 {
+            out.push_byte(b - 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+pub const DOTNET_TO_FILETIME_TICKS: u64 = 504911232000000000u64
+pub const DOTNET_MAX_TICKS: u64 = 3155378975999999999u64
+
+/// Returns true if a normalized archive relative path is a sealed K2 `std-store` proof file
+/// (`share/blood/std-store/k2-std/<hex>/proofs/...`).
+pub fn is_k2_proof_rel_path(norm_rel: str) -> bool {
+    let prefix = "share/blood/std-store/k2-std/"
+    if !norm_rel.starts_with(prefix) {
+        return false
+    }
+    let rest = norm_rel[prefix.len()..norm_rel.len()].clone()
+    let slash = rest.find("/") catch { NotFound => return false }
+    if slash == 0 {
+        return false
+    }
+    for i in 0..slash {
+        let b = rest.byte(i)
+        let is_hex = (b >= 48u8 && b <= 57u8)
+            || (b >= 65u8 && b <= 70u8)
+            || (b >= 97u8 && b <= 102u8)
+        if !is_hex {
+            return false
+        }
+    }
+    let after = rest[slash + 1..rest.len()].clone()
+    after.starts_with("proofs/") && after.len() > 7
+}
+
+/// Converts a .NET `DateTime.Ticks` UTC value (100-ns ticks since 0001-01-01)
+/// into a Windows `FILETIME` value (100-ns ticks since 1601-01-01).
+pub fn dotnet_ticks_to_filetime(ticks: u64, entry_index: u64) -> u64 fails { ParseError } {
+    if ticks < DOTNET_TO_FILETIME_TICKS || ticks > DOTNET_MAX_TICKS {
+        fail ParseError.InvalidProofMtime { line: entry_index + 1 }
+    }
+    ticks - DOTNET_TO_FILETIME_TICKS
+}
+
+/// Parses Blood's binary `.blood-proof-mtimes` metadata (packed little-endian `i64` .NET UTC ticks,
+/// 8 bytes per K2 proof file) into exact Windows `FILETIME` values.
+pub fn parse_binary_proof_mtimes(raw: [u8], expected_count: u64) -> Vec<u64> fails { ParseError } {
+    if raw.len() != expected_count * 8u64 {
+        fail ParseError.InvalidProofMtime { line: 0 }
+    }
+    let out = Vec.with_capacity<u64>(expected_count)
+    for idx in 0..expected_count {
+        let base = idx * 8u64
+        let v: u64 = raw[base].to_u64()
+            | (raw[base + 1].to_u64() << 8u64)
+            | (raw[base + 2].to_u64() << 16u64)
+            | (raw[base + 3].to_u64() << 24u64)
+            | (raw[base + 4].to_u64() << 32u64)
+            | (raw[base + 5].to_u64() << 40u64)
+            | (raw[base + 6].to_u64() << 48u64)
+            | (raw[base + 7].to_u64() << 56u64)
+        let ft = dotnet_ticks_to_filetime(v, idx)?
+        out.push(ft)
+    }
+    out
+}
+
+/// Builds the official Windows release archive filename for version `v`.
+pub fn windows_archive_name(v: Version) -> str {
+    let vs = format_version(v)
+    "blood-$vs-windows-x86_64.zip"
+}
+
+/// Builds a GitHub release asset download URL for `repo` (`owner/repo`), `v`, and `asset`.
+pub fn release_asset_url(repo: str, v: Version, asset: str) -> str fails { ParseError } {
+    let valid_repo = validate_repo_slug(repo)?
+    let vs = format_version(v)
+    "https://github.com/$valid_repo/releases/download/v$vs/$asset"
+}
+
+/// Builds the GitHub API latest release URL for `repo`.
+pub fn latest_release_api_url(repo: str) -> str fails { ParseError } {
+    let valid_repo = validate_repo_slug(repo)?
+    "https://api.github.com/repos/$valid_repo/releases/latest"
+}
+
+/// Parses `bloodwin` CLI arguments (`std.os.args()`).
+pub fn parse_cli_args(args: [str]) -> CliAction fails { ParseError } {
+    if args.is_empty() {
+        return .Help
+    }
+    let cmd = args[0]
+    if cmd == "-h" || cmd == "--help" || cmd == "help" {
+        return .Help
+    }
+    if cmd == "-V" || cmd == "--version" || cmd == "version" {
+        return .ShowVersion
+    }
+    if cmd == "doctor" {
+        if args.len() > 1 {
+            fail ParseError.InvalidCliArgs { message: "doctor takes no arguments" }
+        }
+        return .Doctor
+    }
+    if cmd == "list" || cmd == "ls" {
+        if args.len() > 1 {
+            fail ParseError.InvalidCliArgs { message: "list takes no arguments" }
+        }
+        return .List
+    }
+    if cmd == "which" {
+        if args.len() > 1 {
+            fail ParseError.InvalidCliArgs { message: "which takes no arguments" }
+        }
+        return .Which
+    }
+    if cmd == "update" {
+        let check_only = false
+        let repo = DEFAULT_TOOLCHAIN_REPO
+        let i: u64 = 1
+        while i < args.len() {
+            let a = args[i]
+            if a == "--check" {
+                check_only = true
+                i += 1
+            } else if a == "--repo" {
+                if i + 1 >= args.len() {
+                    fail ParseError.InvalidCliArgs { message: "--repo requires owner/repo" }
+                }
+                repo = validate_repo_slug(args[i + 1])?
+                i += 2
+            } else {
+                fail ParseError.InvalidCliArgs { message: "unknown update flag: $a" }
+            }
+        }
+        return .Update { check_only: check_only, repo: repo }
+    }
+    if cmd == "install" {
+        if args.len() < 2 {
+            fail ParseError.InvalidCliArgs { message: "install requires a version (e.g., 0.0.28 or latest)" }
+        }
+        let target = args[1].clone()
+        if target != "latest" {
+            let _v = parse_version(target)?
+        }
+        let repo = DEFAULT_TOOLCHAIN_REPO
+        let force = false
+        let i: u64 = 2
+        while i < args.len() {
+            let a = args[i]
+            if a == "--force" {
+                force = true
+                i += 1
+            } else if a == "--repo" {
+                if i + 1 >= args.len() {
+                    fail ParseError.InvalidCliArgs { message: "--repo requires owner/repo" }
+                }
+                repo = validate_repo_slug(args[i + 1])?
+                i += 2
+            } else {
+                fail ParseError.InvalidCliArgs { message: "unknown install flag: $a" }
+            }
+        }
+        return .Install { target: target, repo: repo, force: force }
+    }
+    if cmd == "use" {
+        if args.len() < 2 {
+            fail ParseError.InvalidCliArgs { message: "use requires a version (e.g., 0.0.28)" }
+        }
+        let v = parse_version(args[1])?
+        let global_default = false
+        let i: u64 = 2
+        while i < args.len() {
+            let a = args[i]
+            if a == "--global" || a == "--default" {
+                global_default = true
+                i += 1
+            } else {
+                fail ParseError.InvalidCliArgs { message: "unknown use flag: $a" }
+            }
+        }
+        return .Use { version: format_version(v), global_default: global_default }
+    }
+    if cmd == "run" {
+        let pass: Vec<str> = []
+        let i: u64 = 1
+        if i < args.len() && args[i] == "--" {
+            i += 1
+        }
+        while i < args.len() {
+            pass.push(args[i].clone())
+            i += 1
+        }
+        return .Run { passthrough: pass }
+    }
+    fail ParseError.InvalidCliArgs { message: "unknown command: $cmd" }
+}

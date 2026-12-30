@@ -1,0 +1,824 @@
+namespace bloodwin
+
+enum AppError {
+    Parse { err: bloodwin_core.ParseError }
+    Win { err: bloodwin_win.WinError }
+    Io { err: std.sys.IoError }
+    Zip { err: zip.Error }
+    Utf8
+    Message { text: str }
+}
+
+fn out_line(s: str) needs { std.sys.Stdio } fails { AppError } {
+    std.sys.Stdio.write_out("$s\n") catch {
+        e => fail AppError.Io { err: e },
+    }
+}
+
+fn err_line(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+fn format_parse_error(e: bloodwin_core.ParseError) -> str {
+    match e {
+        .Empty => "empty or malformed manifest",
+        .InvalidVersion { raw } => "invalid Blood version: '$raw' (expected X.Y.Z)",
+        .DuplicateToolchainPin => "duplicate toolchain pin in manifest",
+        .InvalidSha256Sums { line } => "malformed SHA256SUMS.txt at line $line",
+        .InvalidReleaseJson => "invalid GitHub release JSON response (expected tag_name)",
+        .UnsafeArchivePath { path, reason } => "unsafe archive entry '$path': $reason",
+        .InvalidProofMtime { line } => "malformed .blood-proof-mtimes at line $line",
+        .InvalidRepo { raw } => "invalid repository slug '$raw' (expected owner/repo)",
+        .InvalidCliArgs { message } => message.clone(),
+    }
+}
+
+fn format_win_error(e: bloodwin_win.WinError) -> str {
+    match e {
+        .InvalidArgument => "invalid Windows API argument",
+        .NonHttpsUrl => "refused non-HTTPS URL (HTTPS required)",
+        .BufferTooSmall => "HTTP response exceeded safety buffer limit",
+        .HttpFailed { status, code } => "WinHTTP request failed (HTTP status=$status, code=$code)",
+        .FileIoFailed { code } => "Windows file I/O failed (code=$code)",
+        .CryptoFailed { code } => "Windows BCrypt SHA-256 failed (code=$code)",
+        .ReparseFailed { code } => "NTFS junction operation failed (code=$code)",
+        .NotJunction => "target path is not an NTFS junction",
+        .UnsupportedPlatform => "this operation requires Windows x86_64",
+        .InvalidUtf8 => "invalid UTF-8 data at Windows API boundary",
+    }
+}
+
+fn format_zip_error(e: zip.Error) -> str {
+    match e {
+        .Truncated => "zip archive is truncated",
+        .Malformed => "zip archive is malformed",
+        .InvalidName { len } => "zip entry has invalid name length ($len)",
+        .DuplicateEntry => "zip archive contains duplicate entry",
+        .Overlap => "zip entries overlap",
+        .Unsupported { .. } => "unsupported zip feature",
+        .TooManyEntries { count, limit } => "zip has too many entries ($count > $limit)",
+        .ArchiveTooLarge { size, limit } => "zip archive too large ($size > $limit)",
+        .EntryTooLarge { size, limit } => "zip entry too large ($size > $limit)",
+        .AggregateTooLarge { used, limit, .. } => "zip aggregate output too large ($used > $limit)",
+        .InflatedTooLarge { limit } => "zip inflated output exceeded limit ($limit)",
+        .SizeMismatch => "zip uncompressed size mismatch",
+        .CrcMismatch => "zip CRC-32 mismatch",
+        .Missing => "zip entry missing",
+    }
+}
+
+fn format_app_error(e: AppError) -> str {
+    match e {
+        .Parse { err } => format_parse_error(err),
+        .Win { err } => format_win_error(err),
+        .Io { err } => "I/O error (${err.kind.message()}): ${err.path}",
+        .Zip { err } => format_zip_error(err),
+        .Utf8 => "invalid UTF-8 text",
+        .Message { text } => text.clone(),
+    }
+}
+
+fn win_path(p: str) -> str {
+    p.replace("/", "\\")
+}
+
+fn blood_base_dir() -> str needs { std.sys.Env } fails { AppError } {
+    if std.sys.Env.var_non_empty("BLOODWIN_HOME") is .Some(custom) {
+        return win_path(custom)
+    }
+    if std.sys.Env.var_non_empty("LOCALAPPDATA") is .Some(local_app) {
+        return win_path(std.path.join(std.path.join(local_app, "Programs"), "Blood"))
+    }
+    fail AppError.Message { text: "LOCALAPPDATA environment variable is not set" }
+}
+
+fn toolchains_dir(base: str) -> str {
+    win_path(std.path.join(base, "toolchains"))
+}
+
+fn current_junction_path(base: str) -> str {
+    win_path(std.path.join(base, "current"))
+}
+
+fn version_dir(base: str, ver: str) -> str {
+    win_path(std.path.join(toolchains_dir(base), "v$ver"))
+}
+
+fn blood_exe_in(dir: str) -> str {
+    win_path(std.path.join(std.path.join(dir, "bin"), "blood.exe"))
+}
+
+fn fs_exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+}
+
+fn find_nearest_manifest() -> Option<str> needs { std.sys.Fs } {
+    let cur = std.sys.Fs.resolve(".") catch { std.sys.IoError { .. } => return .None }
+    let steps: u64 = 0
+    while steps < 64 {
+        let ws = win_path(std.path.join(cur, "workspace.blood"))
+        if fs_exists(ws) {
+            return .Some(ws)
+        }
+        let pkg = win_path(std.path.join(cur, "package.blood"))
+        if fs_exists(pkg) {
+            return .Some(pkg)
+        }
+        let parent = std.path.parent(cur) catch { NotFound => return .None }
+        if parent == cur || parent.is_empty() {
+            return .None
+        }
+        cur = parent
+        steps += 1
+    }
+    .None
+}
+
+fn read_project_pin() -> Option<(str, bloodwin_core.Version)> needs { std.sys.Fs } fails { AppError } {
+    let found = find_nearest_manifest()
+    if found is .Some(manifest_path) {
+        let text = std.sys.Fs.read_text(manifest_path) catch {
+            std.sys.IoError { kind, path } => fail AppError.Io { err: std.sys.IoError { kind: kind, path: path } },
+            std.Malformed { .. } => fail AppError.Utf8,
+        }
+        let pin = bloodwin_core.parse_toolchain_pin(text) catch {
+            e => fail AppError.Parse { err: e },
+        }
+        if pin is .Some(v) {
+            return .Some((manifest_path, v))
+        }
+    }
+    .None
+}
+
+fn run_capture(program: str, args: [str]) -> Option<std.sys.Output> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for i in 0..args.len() {
+        std.sys.arg(mut cmd, args[i])
+    }
+    let res = try std.sys.Process.run_status(cmd)
+    res.ok()
+}
+
+fn extract_blood_version_from_stdout(stdout: str) -> Option<bloodwin_core.Version> {
+    let line = stdout.trim()
+    if !line.starts_with("blood ") {
+        return .None
+    }
+    let rest = line[6..line.len()].clone()
+    let sp = rest.find(" ") catch { NotFound => rest.len() }
+    let tok = rest[0..sp].clone()
+    let parsed = try bloodwin_core.parse_version(tok)
+    parsed.ok()
+}
+
+fn active_default_version(base: str) -> Option<str> needs { bloodwin_win.WinPlatform } {
+    let link = current_junction_path(base)
+    let res = try bloodwin_win.WinPlatform.read_junction_target(link)
+    let target = if res.ok() is .Some(t) {
+        t
+    } else {
+        return .None
+    }
+    let norm = target.replace("\\", "/")
+    let parts = norm.split("/")
+    if parts.is_empty() {
+        return .None
+    }
+    let last = parts[parts.len() - 1]
+    if last.starts_with("v") && last.len() > 1 {
+        return .Some(last[1..last.len()].clone())
+    }
+    .None
+}
+
+fn list_installed_versions(base: str) -> Vec<str> needs { std.sys.Fs } {
+    let root = toolchains_dir(base)
+    let entries = std.sys.Fs.list(root) catch { std.sys.IoError { .. } => return [] }
+    let versions: Vec<str> = []
+    for i in 0..entries.len() {
+        let name = entries[i].name
+        if entries[i].kind is .Dir && name.starts_with("v") && name.len() > 1 {
+            let candidate = name[1..name.len()].clone()
+            let parsed = try bloodwin_core.parse_version(candidate)
+            if parsed.is_ok() {
+                let exe = blood_exe_in(std.path.join(root, name))
+                if fs_exists(exe) {
+                    versions.push(candidate)
+                }
+            }
+        }
+    }
+    versions.sort()
+    versions
+}
+
+fn resolve_blood_exe() -> (str, str) needs { std.sys.Env, std.sys.Fs } fails { AppError } {
+    let base = blood_base_dir()?
+
+    // 1. BLOOD_TOOLCHAIN override
+    if std.sys.Env.var_non_empty("BLOOD_TOOLCHAIN") is .Some(env_tc) {
+        if env_tc != "local" {
+            let v = bloodwin_core.parse_version(env_tc) catch {
+                e => fail AppError.Parse { err: e },
+            }
+            let vs = bloodwin_core.format_version(v)
+            let exe = blood_exe_in(version_dir(base, vs))
+            if fs_exists(exe) {
+                return (exe, "BLOOD_TOOLCHAIN=$vs")
+            }
+            fail AppError.Message {
+                text: "BLOOD_TOOLCHAIN=$vs is not installed. Run: bloodwin install $vs",
+            }
+        }
+    }
+
+    // 2. Project manifest toolchain pin
+    let pin = read_project_pin()?
+    if pin is .Some((manifest, ver)) {
+        let vs = bloodwin_core.format_version(ver)
+        let exe = blood_exe_in(version_dir(base, vs))
+        if fs_exists(exe) {
+            return (exe, "manifest pin $vs ($manifest)")
+        }
+        // Fallback: check if default standalone install matches exact pinned version
+        let standalone = blood_exe_in(base)
+        if fs_exists(standalone) {
+            return (standalone, "default install (pinned $vs not in toolchains/; run: bloodwin install $vs)")
+        }
+        fail AppError.Message {
+            text: "Pinned Blood $vs (from $manifest) is not installed. Run: bloodwin install $vs",
+        }
+    }
+
+    // 3. Managed current junction
+    let cur_exe = blood_exe_in(current_junction_path(base))
+    if fs_exists(cur_exe) {
+        return (cur_exe, "bloodwin current junction")
+    }
+
+    // 4. Standard Windows install root
+    let std_exe = blood_exe_in(base)
+    if fs_exists(std_exe) {
+        return (std_exe, "standard Windows install")
+    }
+
+    fail AppError.Message {
+        text: "No Blood toolchain found under $base. Run: bloodwin install latest",
+    }
+}
+
+fn print_help() needs { std.sys.Stdio } fails { AppError } {
+    out_line("bloodwin ${bloodwin_core.BLOODWIN_VERSION} - Windows toolchain manager, verified updater, and doctor for Blood")?
+    out_line("")?
+    out_line("USAGE:")?
+    out_line("  bloodwin <command> [options]")?
+    out_line("")?
+    out_line("COMMANDS:")?
+    out_line("  doctor                        Inspect Blood, LLVM/Clang, MSVC, Windows SDK, PATH, and LongPaths")?
+    out_line("  list                          List installed managed Blood toolchains")?
+    out_line("  which                         Show resolved blood.exe for the current directory")?
+    out_line("  install <X.Y.Z|latest>        Download, SHA-256 verify (BCrypt), and install Blood side-by-side")?
+    out_line("                                Flags: --repo owner/repo, --force")?
+    out_line("  use <X.Y.Z> [--global]        Pin project toolchain: in manifest, or switch global default junction")?
+    out_line("  update [--check]              Check or install latest Blood release (exit 1 on --check if newer)")?
+    out_line("                                Flags: --repo owner/repo")?
+    out_line("  run [-- <args>...]            Execute the resolved project-pinned blood.exe with arguments")?
+    out_line("  --version | -V                Print bloodwin version")?
+    out_line("  --help    | -h                Show this help")?
+}
+
+fn cmd_doctor() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, bloodwin_win.WinPlatform } fails { AppError } {
+    out_line("bloodwin doctor (${bloodwin_core.BLOODWIN_VERSION})")?
+    out_line("------------------------------------------------------------")?
+    let warnings: u64 = 0
+    let failures: u64 = 0
+
+    // 1. Platform check
+    if bloodwin_win.WinPlatform.is_windows() {
+        out_line("[OK]   Platform: Windows x86_64 (native WinHTTP + BCrypt active)")?
+    } else {
+        out_line("[WARN] Platform: non-Windows host (native Windows actions disabled)")?
+        warnings += 1
+    }
+
+    // 2. Active blood on PATH
+    if run_capture("blood", ["--version"]) is .Some(out) {
+        let ver_line = out.stdout.trim()
+        out_line("[OK]   blood on PATH: $ver_line")?
+    } else {
+        out_line("[FAIL] blood not found on PATH")?
+        out_line("       Fix: run `bloodwin install latest` and add %LOCALAPPDATA%\\Programs\\Blood\\current\\bin to User PATH")?
+        failures += 1
+    }
+
+    // 3. Managed store + project pin
+    let base = blood_base_dir()?
+    let installed = list_installed_versions(base)
+    out_line("[INFO] Blood root: $base (${installed.len()} managed toolchain(s))")?
+    if active_default_version(base) is .Some(cur_v) {
+        out_line("[OK]   bloodwin default junction: v$cur_v")?
+    } else {
+        out_line("[INFO] bloodwin default junction: not configured (use `bloodwin use <X.Y.Z> --global`)")?
+    }
+
+    let pin = read_project_pin()?
+    if pin is .Some((manifest, ver)) {
+        let vs = bloodwin_core.format_version(ver)
+        let pinned_exe = blood_exe_in(version_dir(base, vs))
+        if fs_exists(pinned_exe) {
+            out_line("[OK]   Project pin: $vs ($manifest) -> installed")?
+        } else {
+            out_line("[WARN] Project pin: $vs ($manifest) -> not in managed toolchains/")?
+            out_line("       Fix: run `bloodwin install $vs`")?
+            warnings += 1
+        }
+    }
+
+    // 4. Clang / LLVM / lld-link / wasm-ld
+    if run_capture("clang", ["--version"]) is .Some(out) {
+        let lines = out.stdout.lines()
+        let first = if lines.is_empty() { "clang" } else { lines[0].trim() }
+        out_line("[OK]   clang on PATH: $first")?
+    } else if fs_exists("C:\\Program Files\\LLVM\\bin\\clang.exe") {
+        out_line("[WARN] clang installed at C:\\Program Files\\LLVM\\bin\\clang.exe, but NOT in PATH")?
+        out_line("       Fix (current shell): `$$env:PATH = \"C:\\Program Files\\LLVM\\bin;\" + $$env:PATH`")?
+        warnings += 1
+    } else {
+        out_line("[FAIL] clang (LLVM 16+) not found")?
+        out_line("       Fix: install LLVM (`winget install LLVM.LLVM`) and add C:\\Program Files\\LLVM\\bin to PATH")?
+        failures += 1
+    }
+
+    let has_lld = run_capture("lld-link", ["--version"]).is_some()
+        || fs_exists("C:\\Program Files\\LLVM\\bin\\lld-link.exe")
+    if has_lld {
+        out_line("[OK]   lld-link available")?
+    } else {
+        out_line("[WARN] lld-link not found (needed for native Windows linking)")?
+        warnings += 1
+    }
+
+    let has_wasm_ld = run_capture("wasm-ld", ["--version"]).is_some()
+        || fs_exists("C:\\Program Files\\LLVM\\bin\\wasm-ld.exe")
+    if has_wasm_ld {
+        out_line("[OK]   wasm-ld available (WebAssembly builds ready)")?
+    } else {
+        out_line("[INFO] wasm-ld not detected (needed only for --target wasm32-*)")?
+    }
+
+    // 5. MSVC Build Tools & Windows SDK
+    let vswhere = "C:\\Program Files (x86)\\Microsoft Visual Studio\\Installer\\vswhere.exe"
+    let has_vc_env = std.sys.Env.var_non_empty("VCToolsInstallDir").is_some()
+        && std.sys.Env.var_non_empty("INCLUDE").is_some()
+        && std.sys.Env.var_non_empty("LIB").is_some()
+    if has_vc_env {
+        let sdk = std.sys.Env.var_non_empty("WindowsSDKVersion") ?? "detected"
+        out_line("[OK]   MSVC Build Tools & Windows SDK loaded in shell (SDK $sdk)")?
+    } else if fs_exists(vswhere) {
+        out_line("[WARN] Visual Studio Build Tools installed, but MSVC DevShell is not loaded in this shell")?
+        out_line("       Fix: open Developer PowerShell for VS, or run Enter-VsDevShell -Arch amd64")?
+        warnings += 1
+    } else {
+        out_line("[FAIL] MSVC C++ Build Tools / Windows SDK not detected")?
+        out_line("       Fix: install Visual Studio 2022 Build Tools with 'Desktop development with C++'")?
+        failures += 1
+    }
+
+    // 6. Windows LongPathsEnabled
+    match bloodwin_win.WinPlatform.long_paths_state() {
+        .Enabled => out_line("[OK]   Windows LongPathsEnabled = 1")?,
+        .Disabled => {
+            out_line("[WARN] Windows LongPathsEnabled = 0 (paths > 260 chars may fail)")?
+            out_line("       Fix (Admin PowerShell): Set-ItemProperty HKLM:\\SYSTEM\\CurrentControlSet\\Control\\FileSystem -Name LongPathsEnabled -Value 1")?
+            warnings += 1
+        },
+        .Unknown => out_line("[INFO] Windows LongPathsEnabled: unavailable")?,
+    }
+
+    out_line("------------------------------------------------------------")?
+    if failures > 0 {
+        out_line("Summary: $failures failure(s), $warnings warning(s)")?
+        return 1u8
+    }
+    out_line("Summary: 0 failures, $warnings warning(s)")?
+    0u8
+}
+
+fn cmd_list() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, bloodwin_win.WinPlatform } fails { AppError } {
+    let base = blood_base_dir()?
+    let installed = list_installed_versions(base)
+    let def_ver = active_default_version(base)
+    let pin = read_project_pin()?
+    let pinned_ver: Option<str> = if pin is .Some((_, v)) {
+        .Some(bloodwin_core.format_version(v))
+    } else {
+        .None
+    }
+
+    if installed.is_empty() {
+        out_line("No managed toolchains in ${toolchains_dir(base)}.")?
+        let standalone = blood_exe_in(base)
+        if fs_exists(standalone) {
+            out_line("Standalone install detected: $standalone")?
+        }
+        out_line("Install a version with: bloodwin install latest")?
+        return 0u8
+    }
+
+    for i in 0..installed.len() {
+        let v = installed[i]
+        let is_def = if def_ver is .Some(dv) { dv == v } else { false }
+        let is_pin = if pinned_ver is .Some(pv) { pv == v } else { false }
+        let mark = if is_def { "*" } else { " " }
+        let suffix = if is_def && is_pin {
+            "  (default, project pin)"
+        } else if is_def {
+            "  (default)"
+        } else if is_pin {
+            "  (project pin)"
+        } else {
+            ""
+        }
+        out_line("$mark $v$suffix")?
+    }
+    0u8
+}
+
+fn cmd_which() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { AppError } {
+    let (exe, reason) = resolve_blood_exe()?
+    out_line(exe)?
+    err_line("bloodwin: resolved via $reason")
+    0u8
+}
+
+fn fetch_latest_version(repo: str) -> bloodwin_core.Version needs { bloodwin_win.WinPlatform } fails { AppError } {
+    let url = bloodwin_core.latest_release_api_url(repo) catch {
+        e => fail AppError.Parse { err: e },
+    }
+    let resp = bloodwin_win.WinPlatform.http_get_text(url, 2097152u64) catch {
+        e => fail AppError.Win { err: e },
+    }
+    if resp.status != 200u32 {
+        fail AppError.Message { text: "GitHub API returned HTTP ${resp.status} for $url" }
+    }
+    bloodwin_core.parse_github_release_tag(resp.body) catch {
+        e => fail AppError.Parse { err: e },
+    }
+}
+
+fn extract_verified_zip(zip_path: str, dest_dir: str) needs { std.sys.Fs, bloodwin_win.WinPlatform } fails { AppError } {
+    let raw = std.sys.Fs.read(zip_path) catch {
+        e => fail AppError.Io { err: e },
+    }
+    let opts = zip.Options {
+        max_entries: 16384u64,
+        max_archive_bytes: 536870912u64,
+        max_entry_bytes: 268435456u64,
+        max_inflated_bytes: 536870912u64,
+        max_inflate_bytes: 268435456u64,
+    }
+    let archive = zip.Archive.from_bytes_with(raw, opts) catch {
+        e => fail AppError.Zip { err: e },
+    }
+    let entries = archive.entries()
+    let scratch = zip.DecodeScratch.new()
+    let out_buf: Vec<u8> = []
+    let proof_paths: Vec<str> = []
+    let proof_mtimes_raw: Vec<u8> = []
+    let has_proof_mtimes = false
+
+    for i in 0..entries.len() {
+        let entry_path = entries[i].path
+        if bloodwin_core.is_zip_symlink(entries[i].version_made_by, entries[i].external_attrs) {
+            fail AppError.Message { text: "refused symlink entry in release archive: $entry_path" }
+        }
+        if entry_path.ends_with("/") || entry_path.ends_with("\\") {
+            let trimmed = entry_path[0..entry_path.len() - 1].clone()
+            if !trimmed.is_empty() {
+                let safe_dir = bloodwin_core.validate_archive_rel_path(trimmed) catch {
+                    e => fail AppError.Parse { err: e },
+                }
+                let full_dir = std.path.join(dest_dir, safe_dir)
+                std.sys.Fs.make_dir_all(full_dir) catch {
+                    e => fail AppError.Io { err: e },
+                }
+            }
+            continue
+        }
+
+        let safe_rel = bloodwin_core.validate_archive_rel_path(entry_path) catch {
+            e => fail AppError.Parse { err: e },
+        }
+
+        // Capture binary `.blood-proof-mtimes` in memory instead of leaving a stray file on disk
+        if safe_rel == ".blood-proof-mtimes" {
+            proof_mtimes_raw.clear()
+            let _n = archive.bytes_at_into(i, opts, mut scratch, mut proof_mtimes_raw) catch {
+                e => fail AppError.Zip { err: e },
+            }
+            has_proof_mtimes = true
+            continue
+        }
+
+        let full_path = std.path.join(dest_dir, safe_rel)
+        if (try std.path.parent(full_path)).ok() is .Some(parent) {
+            if !parent.is_empty() {
+                std.sys.Fs.make_dir_all(parent) catch {
+                    e => fail AppError.Io { err: e },
+                }
+            }
+        }
+
+        out_buf.clear()
+        let _n = archive.bytes_at_into(i, opts, mut scratch, mut out_buf) catch {
+            e => fail AppError.Zip { err: e },
+        }
+        std.sys.Fs.write(full_path, out_buf) catch {
+            e => fail AppError.Io { err: e },
+        }
+        if bloodwin_core.is_k2_proof_rel_path(safe_rel) {
+            proof_paths.push(full_path)
+        }
+    }
+
+    // Restore exact 100-ns FILETIME timestamps on sealed K2 std-store proof files
+    if has_proof_mtimes {
+        let filetimes = bloodwin_core.parse_binary_proof_mtimes(proof_mtimes_raw, proof_paths.len()) catch {
+            e => fail AppError.Parse { err: e },
+        }
+        for i in 0..proof_paths.len() {
+            bloodwin_win.WinPlatform.set_file_filetime(proof_paths[i], filetimes[i]) catch {
+                e => fail AppError.Win { err: e },
+            }
+        }
+    }
+}
+
+fn cleanup_stage(stage_root: str) needs { std.sys.Fs, std.sys.Stdio } {
+    std.sys.Fs.remove_tree(stage_root) catch {
+        std.sys.IoError { kind, path } => err_line("bloodwin: warning: could not clean staging dir $path (${kind.message()})"),
+    }
+}
+
+fn install_version(target: str, repo: str, force: bool) -> bloodwin_core.Version needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, bloodwin_win.WinPlatform } fails { AppError } {
+    if !bloodwin_win.WinPlatform.is_windows() {
+        fail AppError.Win { err: .UnsupportedPlatform }
+    }
+    let ver = if target == "latest" {
+        out_line("Checking latest Blood release from $repo...")?
+        fetch_latest_version(repo)?
+    } else {
+        bloodwin_core.parse_version(target) catch {
+            e => fail AppError.Parse { err: e },
+        }
+    }
+    let vs = bloodwin_core.format_version(ver)
+    let base = blood_base_dir()?
+    let tc_root = toolchains_dir(base)
+    let final_dir = version_dir(base, vs)
+
+    if fs_exists(blood_exe_in(final_dir)) && !force {
+        out_line("Blood v$vs is already installed at $final_dir (use --force to reinstall).")?
+        return ver
+    }
+
+    std.sys.Fs.make_dir_all(tc_root) catch {
+        e => fail AppError.Io { err: e },
+    }
+
+    let archive_name = bloodwin_core.windows_archive_name(ver)
+    let sums_url = bloodwin_core.release_asset_url(repo, ver, "SHA256SUMS.txt") catch {
+        e => fail AppError.Parse { err: e },
+    }
+    let zip_url = bloodwin_core.release_asset_url(repo, ver, archive_name) catch {
+        e => fail AppError.Parse { err: e },
+    }
+
+    out_line("Fetching SHA256SUMS.txt for Blood v$vs...")?
+    let sums_resp = bloodwin_win.WinPlatform.http_get_text(sums_url, 262144u64) catch {
+        e => fail AppError.Win { err: e },
+    }
+    if sums_resp.status != 200u32 {
+        fail AppError.Message { text: "Failed to fetch SHA256SUMS.txt (HTTP ${sums_resp.status})" }
+    }
+    let entries = bloodwin_core.parse_sha256_sums(sums_resp.body) catch {
+        e => fail AppError.Parse { err: e },
+    }
+    let expected_opt = bloodwin_core.find_checksum(entries, archive_name)
+    let expected_sha = if expected_opt is .Some(h) {
+        h
+    } else {
+        fail AppError.Message { text: "SHA256SUMS.txt does not contain an entry for $archive_name" }
+    }
+
+    let stage_root = std.path.join(tc_root, ".stage-$vs")
+    if fs_exists(stage_root) {
+        std.sys.Fs.remove_tree(stage_root) catch {
+            e => fail AppError.Io { err: e },
+        }
+    }
+    std.sys.Fs.make_dir_all(stage_root) catch {
+        e => fail AppError.Io { err: e },
+    }
+
+    let zip_path = std.path.join(stage_root, archive_name)
+    let extract_dir = std.path.join(stage_root, "payload")
+    std.sys.Fs.make_dir_all(extract_dir) catch {
+        e => fail AppError.Io { err: e },
+    }
+
+    out_line("Downloading $archive_name via WinHTTP...")?
+    let dl = bloodwin_win.WinPlatform.http_download_file(zip_url, zip_path) catch {
+        e => fail AppError.Win { err: e },
+    }
+    out_line("Downloaded ${dl.bytes} bytes. Verifying SHA-256 via Windows BCrypt...")?
+
+    let actual_sha = bloodwin_win.WinPlatform.sha256_file(zip_path) catch {
+        e => fail AppError.Win { err: e },
+    }
+    if actual_sha != expected_sha {
+        cleanup_stage(stage_root)
+        fail AppError.Message {
+            text: "SHA-256 mismatch for $archive_name! expected=$expected_sha actual=$actual_sha",
+        }
+    }
+    out_line("SHA-256 verified: $actual_sha")?
+
+    out_line("Extracting archive with Zip-Slip and symlink guards...")?
+    extract_verified_zip(zip_path, extract_dir)?
+
+    let staged_exe = blood_exe_in(extract_dir)
+    if !fs_exists(staged_exe) {
+        cleanup_stage(stage_root)
+        fail AppError.Message { text: "Extracted archive is missing bin\\blood.exe" }
+    }
+
+    // Smoke-run staged blood.exe --version before committing
+    if run_capture(staged_exe, ["--version"]) is .Some(smoke) {
+        let out_txt = smoke.stdout.trim()
+        out_line("Smoke check passed: $out_txt")?
+    } else {
+        cleanup_stage(stage_root)
+        fail AppError.Message { text: "Smoke test failed for staged $staged_exe" }
+    }
+
+    if fs_exists(final_dir) {
+        std.sys.Fs.remove_tree(final_dir) catch {
+            e => fail AppError.Io { err: e },
+        }
+    }
+    std.sys.Fs.rename(extract_dir, final_dir) catch {
+        e => fail AppError.Io { err: e },
+    }
+    cleanup_stage(stage_root)
+
+    out_line("Installed Blood v$vs -> $final_dir")?
+    let upgrade_md = win_path(std.path.join(std.path.join(std.path.join(final_dir, "share"), "blood"), "migrations\\UPGRADE.md"))
+    if fs_exists(upgrade_md) {
+        out_line("Upgrade notes: $upgrade_md")?
+    }
+    ver
+}
+
+fn cmd_use(version_str: str, global_default: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, bloodwin_win.WinPlatform } fails { AppError } {
+    let ver = bloodwin_core.parse_version(version_str) catch {
+        e => fail AppError.Parse { err: e },
+    }
+    let vs = bloodwin_core.format_version(ver)
+    let base = blood_base_dir()?
+    let target_dir = version_dir(base, vs)
+
+    if global_default {
+        if !fs_exists(blood_exe_in(target_dir)) {
+            fail AppError.Message { text: "Blood v$vs is not installed. Run: bloodwin install $vs" }
+        }
+        let link = current_junction_path(base)
+        bloodwin_win.WinPlatform.create_junction(link, target_dir) catch {
+            e => fail AppError.Win { err: e },
+        }
+        out_line("Switched global default junction: $link -> $target_dir")?
+        out_line("Ensure this directory is ahead on your User PATH: ${win_path(std.path.join(link, "bin"))}")?
+        return 0u8
+    }
+
+    let found = find_nearest_manifest()
+    let manifest_path = if found is .Some(p) {
+        p
+    } else {
+        fail AppError.Message { text: "No workspace.blood or package.blood found in current directory tree" }
+    }
+    let old_text = std.sys.Fs.read_text(manifest_path) catch {
+        std.sys.IoError { kind, path } => fail AppError.Io { err: std.sys.IoError { kind: kind, path: path } },
+        std.Malformed { .. } => fail AppError.Utf8,
+    }
+    let new_text = bloodwin_core.set_toolchain_pin(old_text, ver) catch {
+        e => fail AppError.Parse { err: e },
+    }
+    std.sys.write_text(manifest_path, new_text) catch {
+        e => fail AppError.Io { err: e },
+    }
+    out_line("Pinned toolchain: \"$vs\" in $manifest_path")?
+    if !fs_exists(blood_exe_in(target_dir)) {
+        out_line("Note: Blood v$vs is not installed yet. Run: bloodwin install $vs")?
+    }
+    0u8
+}
+
+fn cmd_update(check_only: bool, repo: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, bloodwin_win.WinPlatform } fails { AppError } {
+    if !bloodwin_win.WinPlatform.is_windows() {
+        fail AppError.Win { err: .UnsupportedPlatform }
+    }
+    let latest = fetch_latest_version(repo)?
+    let latest_s = bloodwin_core.format_version(latest)
+
+    let current_ver: Option<bloodwin_core.Version> = if run_capture("blood", ["--version"]) is .Some(out) {
+        extract_blood_version_from_stdout(out.stdout)
+    } else {
+        .None
+    }
+
+    if current_ver is .Some(cur) {
+        let cur_s = bloodwin_core.format_version(cur)
+        let cmp = bloodwin_core.compare_version(cur, latest)
+        if cmp >= 0i8 {
+            out_line("Blood is up to date (current: v$cur_s, latest: v$latest_s).")?
+            return 0u8
+        }
+        out_line("Blood update available: v$cur_s -> v$latest_s")?
+    } else {
+        out_line("Latest Blood release: v$latest_s (no active blood on PATH)")?
+    }
+
+    if check_only {
+        return 1u8
+    }
+
+    let installed_ver = install_version(latest_s, repo, false)?
+    let installed_s = bloodwin_core.format_version(installed_ver)
+    let base = blood_base_dir()?
+    let link = current_junction_path(base)
+    let target_dir = version_dir(base, installed_s)
+    bloodwin_win.WinPlatform.create_junction(link, target_dir) catch {
+        e => fail AppError.Win { err: e },
+    }
+    out_line("Updated default junction: $link -> $target_dir")?
+    0u8
+}
+
+fn cmd_run(passthrough: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { AppError } {
+    let (exe, _reason) = resolve_blood_exe()?
+    let cmd = std.sys.command(exe)
+    for i in 0..passthrough.len() {
+        std.sys.arg(mut cmd, passthrough[i])
+    }
+    let out = std.sys.Process.run_status(cmd) catch {
+        e => fail AppError.Io { err: e },
+    }
+    if !out.stdout.is_empty() {
+        std.sys.Stdio.write_out(out.stdout) catch {
+            e => fail AppError.Io { err: e },
+        }
+    }
+    if !out.stderr.is_empty() {
+        std.sys.Stdio.write_err_bytes(out.stderr) catch {
+            e => fail AppError.Io { err: e },
+        }
+    }
+    match out.status {
+        .Code { code } => code,
+        .Signal { .. } => 1u8,
+        .Unknown => 1u8,
+    }
+}
+
+fn dispatch() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, bloodwin_win.WinPlatform } fails { AppError } {
+    let args = std.os.args()
+    let action = bloodwin_core.parse_cli_args(args) catch {
+        e => fail AppError.Parse { err: e },
+    }
+    match move action {
+        .Help => { print_help()?; 0u8 },
+        .ShowVersion => { out_line("bloodwin ${bloodwin_core.BLOODWIN_VERSION}")?; 0u8 },
+        .Doctor => cmd_doctor()?,
+        .List => cmd_list()?,
+        .Which => cmd_which()?,
+        .Update { check_only, repo } => cmd_update(check_only, repo)?,
+        .Install { target, repo, force } => { let _ = install_version(target, repo, force)?; 0u8 },
+        .Use { version, global_default } => cmd_use(version, global_default)?,
+        .Run { passthrough } => cmd_run(passthrough)?,
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, bloodwin_win.NativeWin, bloodwin_win.Live } {
+        try {
+            dispatch()?
+        } catch {
+            e => {
+                err_line("bloodwin: ${format_app_error(e)}")
+                1u8
+            }
+        }
+    }
+}

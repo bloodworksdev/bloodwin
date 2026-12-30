@@ -1,0 +1,155 @@
+namespace bloodwin_win
+
+@derive(Copy, Eq)
+pub enum WinError {
+    InvalidArgument
+    NonHttpsUrl
+    BufferTooSmall
+    HttpFailed { status: u32, code: i32 }
+    FileIoFailed { code: i32 }
+    CryptoFailed { code: i32 }
+    ReparseFailed { code: i32 }
+    NotJunction
+    UnsupportedPlatform
+    InvalidUtf8
+}
+
+pub struct HttpTextResponse {
+    pub status: u32
+    pub body: str
+}
+
+@derive(Copy, Eq)
+pub struct DownloadReport {
+    pub status: u32
+    pub bytes: u64
+}
+
+@derive(Copy, Eq)
+pub enum LongPathsState {
+    Enabled
+    Disabled
+    Unknown
+}
+
+pub extern service NativeWin {
+    fn is_windows() -> i32 = "bw_is_windows"
+    fn http_get_text(url: [u8], mut out: [u8], mut out_len: u64, mut status: u32) -> i32 = "bw_http_get_text"
+    fn http_download_file(url: [u8], dest: [u8], mut status: u32, mut written: u64) -> i32 = "bw_http_download_file"
+    fn sha256_file(path: [u8], mut out_hex: [u8]) -> i32 = "bw_sha256_file"
+    fn set_file_filetime(path: [u8], filetime_ticks: u64) -> i32 = "bw_set_file_filetime"
+    fn check_long_paths_enabled() -> i32 = "bw_check_long_paths_enabled"
+    fn create_junction(link: [u8], target: [u8]) -> i32 = "bw_create_junction"
+    fn read_junction_target(link: [u8], mut out: [u8], mut out_len: u64) -> i32 = "bw_read_junction_target"
+}
+
+/// High-level safe Windows OS operations service (swappable `.Live` vs `.Fake` layer).
+pub service WinPlatform {
+    fn is_windows() -> bool
+    fn http_get_text(url: str, max_bytes: u64) -> HttpTextResponse fails { WinError }
+    fn http_download_file(url: str, dest_path: str) -> DownloadReport fails { WinError }
+    fn sha256_file(path: str) -> str fails { WinError }
+    fn set_file_filetime(path: str, filetime_ticks: u64) fails { WinError }
+    fn long_paths_state() -> LongPathsState
+    fn create_junction(link_path: str, target_path: str) fails { WinError }
+    fn read_junction_target(link_path: str) -> str fails { WinError }
+}
+
+priv fn map_code(rc: i32, status: u32) -> WinError {
+    if rc == -100 { return .UnsupportedPlatform }
+    if rc == -1 { return .InvalidArgument }
+    if rc == -2 { return .InvalidUtf8 }
+    if rc == -3 { return .NonHttpsUrl }
+    if rc == -4 { return .BufferTooSmall }
+    if rc == -5 || rc == -6 || rc == -7 || rc == -8 { return .HttpFailed { status: status, code: rc } }
+    if rc == -9 { return .FileIoFailed { code: rc } }
+    if rc == -10 { return .CryptoFailed { code: rc } }
+    if rc == -12 { return .NotJunction }
+    .ReparseFailed { code: rc }
+}
+
+pub layer Live: WinPlatform needs { NativeWin } {
+    fn is_windows() -> bool {
+        NativeWin.is_windows() == 1
+    }
+
+    fn http_get_text(url: str, max_bytes: u64) -> HttpTextResponse fails { WinError } {
+        let cap = if max_bytes == 0 { 1048576u64 } else { max_bytes }
+        let buf = Vec.filled<u8>(cap, 0u8)
+        let out_len: u64 = 0
+        let status: u32 = 0
+        let rc = NativeWin.http_get_text(url, mut buf.items.slice_mut(0, cap), mut out_len, mut status)
+        if rc != 0 {
+            fail map_code(rc, status)
+        }
+        let body = std.text.from_utf8_slice(buf.view_of()[0..out_len]) catch {
+            std.Malformed { .. } => fail WinError.InvalidUtf8,
+        }
+        HttpTextResponse { status: status, body: body }
+    }
+
+    fn http_download_file(url: str, dest_path: str) -> DownloadReport fails { WinError } {
+        let status: u32 = 0
+        let written: u64 = 0
+        let rc = NativeWin.http_download_file(url, dest_path, mut status, mut written)
+        if rc != 0 {
+            fail map_code(rc, status)
+        }
+        DownloadReport { status: status, bytes: written }
+    }
+
+    fn sha256_file(path: str) -> str fails { WinError } {
+        let hex_buf = Vec.filled<u8>(64, 0u8)
+        let rc = NativeWin.sha256_file(path, mut hex_buf.items.slice_mut(0, 64))
+        if rc != 0 {
+            fail map_code(rc, 0u32)
+        }
+        std.text.from_utf8(hex_buf) catch {
+            std.Malformed { .. } => fail WinError.InvalidUtf8,
+        }
+    }
+
+    fn set_file_filetime(path: str, filetime_ticks: u64) fails { WinError } {
+        let rc = NativeWin.set_file_filetime(path, filetime_ticks)
+        if rc != 0 {
+            fail map_code(rc, 0u32)
+        }
+    }
+
+    fn long_paths_state() -> LongPathsState {
+        let v = NativeWin.check_long_paths_enabled()
+        if v == 1 { .Enabled } else if v == 0 { .Disabled } else { .Unknown }
+    }
+
+    fn create_junction(link_path: str, target_path: str) fails { WinError } {
+        let rc = NativeWin.create_junction(link_path, target_path)
+        if rc != 0 {
+            fail map_code(rc, 0u32)
+        }
+    }
+
+    fn read_junction_target(link_path: str) -> str fails { WinError } {
+        let cap: u64 = 8192
+        let buf = Vec.filled<u8>(cap, 0u8)
+        let out_len: u64 = 0
+        let rc = NativeWin.read_junction_target(link_path, mut buf.items.slice_mut(0, cap), mut out_len)
+        if rc != 0 {
+            fail map_code(rc, 0u32)
+        }
+        std.text.from_utf8_slice(buf.view_of()[0..out_len]) catch {
+            std.Malformed { .. } => fail WinError.InvalidUtf8,
+        }
+    }
+}
+
+/// Pure test double layer (no OS calls, no FFI).
+pub layer FakeUnsupported: WinPlatform {
+    fn is_windows() -> bool { false }
+    fn http_get_text(_url: str, _max_bytes: u64) -> HttpTextResponse fails { WinError } { fail .UnsupportedPlatform }
+    fn http_download_file(_url: str, _dest_path: str) -> DownloadReport fails { WinError } { fail .UnsupportedPlatform }
+    fn sha256_file(_path: str) -> str fails { WinError } { fail .UnsupportedPlatform }
+    fn set_file_filetime(_path: str, _filetime_ticks: u64) fails { WinError } { fail .UnsupportedPlatform }
+    fn long_paths_state() -> LongPathsState { .Unknown }
+    fn create_junction(_link_path: str, _target_path: str) fails { WinError } { fail .UnsupportedPlatform }
+    fn read_junction_target(_link_path: str) -> str fails { WinError } { fail .UnsupportedPlatform }
+}

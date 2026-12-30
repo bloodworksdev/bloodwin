@@ -1,0 +1,17 @@
+Package {
+    name: "bloodwin"
+    version: "0.1.0"
+    entry: "bloodwin.main"
+    caps: [.Env, .Fs, .Net, .Process, .Stdio]
+    deps: [
+        Dep { name: "bloodwin_core", caps: [] }
+        Dep { name: "bloodwin_win", caps: [.Fs, .Net], allow_ffi: true }
+        Dep { name: "zip", source: .Blood }
+    ]
+    windows: Windows {
+        product: "bloodwin"
+        description: "Windows toolchain manager, verified updater, and environment doctor for the Blood programming language"
+        company: "bloodworksdev"
+        copyright: "MIT License - Copyright (c) 2026 bloodworksdev"
+    }
+}
