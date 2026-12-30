@@ -1,0 +1,95 @@
+namespace bloodwin_core
+
+test "parse_migration_file parses real schema v1 rules including raw strings and comments" {
+    let sample = """
+// Migration rules for v0.0.28 (schema_version 1).
+Migration {
+    schema_version: 1
+    to: "0.0.28"
+    rules: [
+        .Rename { from: "std.sys.FileAdvice", to: "std.sys.AccessAdvice", origin: .Std }
+        .Note { symbol: "crypto.openssl.Live", message: "use crypto.awslc", origin: .Blood }
+        .Replace { pattern: r#"cache.old($$x)"#, to: r#"cache.new($$x)"# }
+        .Pass { name: "namespace-semicolon", from_before: "0.0.27" }
+    ]
+}
+"""
+    let spec = parse_migration_file(sample)?
+    assert spec.schema_version == 1
+    assert !spec.bridge
+    if spec.to_version is .Some(v) {
+        assert v == Version { major: 0, minor: 0, patch: 28 }
+    } else {
+        assert false
+    }
+    assert spec.rules.len() == 4
+}
+
+test "syntax passes rewrite code safely while preserving strings and comments verbatim" {
+    let src = "// namespace keep;\nnamespace demo.app;\nlet s = \"namespace keep; @attr(a = 1) |u64| -> bool\"\n@derive()\n@std.Json(omit_empty = true)\npub fn f(cb: |u64, str| -> bool, x: Option<u64>) -> bool {\n    match x {\n        .None { .. } => false,\n        .Some(v) => cb(v, s),\n    }\n}\n"
+
+    let (s1, e1) = pass_namespace_semicolon(src)
+    assert e1 == 1
+    assert s1.contains("namespace demo.app\n")
+    assert s1.contains("// namespace keep;")
+    assert s1.contains("\"namespace keep;")
+
+    let (s2, e2) = pass_attribute_syntax(s1)
+    assert e2 == 2
+    assert s2.contains("@derive\n")
+    assert s2.contains("@std.Json(omit_empty: true)")
+    assert s2.contains("@attr(a = 1)") // untouched inside string literal!
+
+    let (s3, e3) = pass_bare_match_variant(s2)
+    assert e3 == 1
+    assert s3.contains(".None => false")
+
+    let (s4, e4) = pass_callable_type(s3)
+    assert e4 == 1
+    assert s4.contains("cb: (u64, str) -> bool")
+    assert s4.contains("|u64| -> bool\"") // untouched inside string literal!
+
+    // Idempotence: second pass makes 0 edits
+    let (_, e1_again) = pass_namespace_semicolon(s4)
+    let (_, e2_again) = pass_attribute_syntax(s4)
+    let (_, e3_again) = pass_bare_match_variant(s4)
+    let (_, e4_again) = pass_callable_type(s4)
+    assert e1_again == 0 && e2_again == 0 && e3_again == 0 && e4_again == 0
+}
+
+test "apply_migration_rules renames qualified paths, flags notes, and never touches strings or comments" {
+    let rules: Vec<MigrationRule> = [
+        .Rename { from: "std.sys.FileAdvice", to: "std.sys.AccessAdvice" },
+        .Note { symbol: "crypto.openssl.Live", message: "replace with crypto.awslc" },
+        .Replace { pattern: "cache.old($$x)", to: "cache.new($$x)" },
+    ]
+    let code = "// std.sys.FileAdvice in comment\nlet txt = \"std.sys.FileAdvice\"\nlet a = std.sys.FileAdvice.Normal\nprovide { crypto.openssl.Live } {\n    cache.old(1)\n}\n"
+    let res = apply_migration_rules(code, rules, .None)?
+    assert res.edits == 1
+    assert res.content.contains("// std.sys.FileAdvice in comment")
+    assert res.content.contains("\"std.sys.FileAdvice\"")
+    assert res.content.contains("let a = std.sys.AccessAdvice.Normal")
+    assert res.notes.len() == 2
+    assert res.notes[0].symbol == "crypto.openssl.Live"
+    assert res.notes[1].symbol == "cache.old"
+
+    let diff = format_line_diff("src/demo.blood", code, res.content)
+    assert diff.contains("-3: let a = std.sys.FileAdvice.Normal")
+    assert diff.contains("+3: let a = std.sys.AccessAdvice.Normal")
+}
+
+test "parse_cli_args handles rewrite modes and rejects conflicting flags" {
+    assert parse_cli_args(["rewrite", "--list"])? is .RewriteList
+    let r = parse_cli_args(["rewrite", "--to", "0.0.28", "--from", "0.0.26", "--apply", "--in", "packages"])?
+    if r is .Rewrite { to_version, from_version, apply, in_dirs, .. } {
+        assert apply
+        assert in_dirs.len() == 1
+        assert to_version is .Some(_)
+        assert from_version is .Some(_)
+    } else {
+        assert false
+    }
+    assert (try parse_cli_args(["rewrite", "--list", "--apply"])).is_err()
+    assert (try parse_cli_args(["rewrite", "--to", "0.0.28", "--pass", "namespace-semicolon"])).is_err()
+    assert (try parse_cli_args(["rewrite"])).is_err()
+}

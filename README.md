@@ -24,7 +24,8 @@ Cross-platform (Windows-first) toolchain manager, verified updater, and environm
 | `bloodwin install <X.Y.Z\|latest>` | Downloads the official Windows release ZIP via `WinHTTP`, verifies SHA-256 via Windows `BCrypt`, guards against Zip-Slip & symlinks, restores `.blood-proof-mtimes`, smoke-checks `blood.exe --version`, and installs side-by-side (`--repo owner/repo`, `--force`) |
 | `bloodwin use <X.Y.Z> [--global]` | Updates `toolchain: "X.Y.Z"` in the nearest `workspace.blood`/`package.blood`, or switches the zero-admin NTFS `current` junction with `--global` |
 | `bloodwin update [--check]` | Checks for or installs the latest Blood release (`--check` exits `0` if up to date, `1` if a newer release is available) |
-| `bloodwin run [-- <args>...]` | Runs the resolved project-pinned `blood.exe` with forwarded arguments and exit code |
+| `bloodwin run [-- <args>...]` | Runs the resolved project-pinned Blood compiler with forwarded arguments and exit code |
+| `bloodwin rewrite <mode>` | Cross-platform migration assistant (bridges POSIX-only `blood rewrite --to` on Windows): `--list`, `--to X.Y.Z [--from A.B.C]`, `--pass NAME`, or `RULES.blood` with `--dry-run` diff preview, `--apply`, clean-Git guard (`--allow-dirty`), and `--in DIR` |
 
 ## Environment Variables
 
@@ -35,7 +36,7 @@ Cross-platform (Windows-first) toolchain manager, verified updater, and environm
 
 | Package | Role | `caps` | FFI |
 |---|---|---|---|
-| `packages/bloodwin_core` | Pure parsing, SemVer, manifest pin editor, `SHA256SUMS.txt`, GitHub JSON, Zip-Slip & reserved-name guards, `.blood-proof-mtimes`, CLI args | `[]` | None (`blood test --engine vm`) |
+| `packages/bloodwin_core` | Pure parsing, SemVer, manifest pin editor, `SHA256SUMS.txt`, GitHub JSON, Zip-Slip & reserved-name guards, `.blood-proof-mtimes`, `Migration` (`to-*.blood`) parser, lossless token-safe Blood rewriter & diff engine, CLI args | `[]` | None (`blood test --engine vm`) |
 | `packages/bloodwin_win` | Safe `WinPlatform` `service` (`.Live` + `.FakeUnsupported` layers) over tiny auditable C11 Windows SDK shims (`winhttp`, `bcrypt`, `advapi32`, `kernel32`; zero `std.Unsafe`) | `[.Fs, .Net]` | Yes (`c/bloodwin_win.c`) |
 | `apps/bloodwin` | Executable CLI (`bloodwin.exe`) combining `bloodwin_core`, `bloodwin_win`, and official Blood `zip` | `[.Env, .Fs, .Net, .Process, .Stdio]` | Via `bloodwin_win` |
 

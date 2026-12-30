@@ -395,6 +395,9 @@ fn print_help() needs { std.sys.Stdio } fails { AppError } {
     out_line("  update [--check]              Check or install latest Blood release (exit 1 on --check if newer)")?
     out_line("                                Flags: --repo owner/repo")?
     out_line("  run [-- <args>...]            Execute the resolved project-pinned Blood compiler with arguments")?
+    out_line("  rewrite <mode> [options]      Cross-platform Blood migration assistant (bridges POSIX-only `blood rewrite`)")?
+    out_line("                                Modes: --list | --to X.Y.Z [--from A.B.C] | --pass NAME | RULES.blood")?
+    out_line("                                Flags: --dry-run (default), --apply, --allow-dirty, --in DIR")?
     out_line("  --version | -V                Print bloodwin version")?
     out_line("  --help    | -h                Show this help")?
 }
@@ -941,6 +944,266 @@ fn cmd_run(passthrough: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Pr
     }
 }
 
+fn is_ignored_walk_dir(name: str) -> bool {
+    name == ".git"
+        || name == ".blood"
+        || name == "dist"
+        || name == "target"
+        || name == "node_modules"
+        || name == ".venv"
+}
+
+fn collect_blood_files_into(dir: str, is_win: bool, mut out: Vec<str>) needs { std.sys.Fs } fails { AppError } {
+    let entries = std.sys.Fs.list(dir) catch {
+        e => fail AppError.Io { err: e },
+    }
+    for i in 0..entries.len() {
+        let name = entries[i].name
+        let full = norm_path(std.path.join(dir, name), is_win)
+        match entries[i].kind {
+            .Dir => {
+                if !is_ignored_walk_dir(name) {
+                    collect_blood_files_into(full, is_win, mut out)?
+                }
+            },
+            .File => {
+                if name.ends_with(".blood") {
+                    out.push(full)
+                }
+            },
+            .Symlink => {},
+            .Other => {},
+        }
+    }
+}
+
+fn find_migrations_dir(target_ver: str, is_win: bool) -> str needs { std.sys.Env, std.sys.Fs } fails { AppError } {
+    let base = blood_base_dir(is_win)?
+    let candidates: Vec<str> = []
+    if is_win {
+        candidates.push(norm_path(std.path.join(version_dir(base, target_ver, true), "share/blood/migrations"), true))
+        candidates.push(norm_path(std.path.join(current_link_path(base, true), "share/blood/migrations"), true))
+        candidates.push(norm_path(std.path.join(base, "share/blood/migrations"), true))
+    } else {
+        candidates.push(std.path.join(version_dir(base, target_ver, false), "share/migrations"))
+        candidates.push(std.path.join(current_link_path(base, false), "share/migrations"))
+        candidates.push(std.path.join(base, "share/migrations"))
+    }
+    for i in 0..candidates.len() {
+        if fs_exists(candidates[i]) {
+            return candidates[i].clone()
+        }
+    }
+    fail AppError.Message {
+        text: "Could not locate bundled Blood migrations directory for v$target_ver. Install v$target_ver first: bloodwin install $target_ver",
+    }
+}
+
+fn load_rules_for_range(to_ver: bloodwin_core.Version, from_ver: Option<bloodwin_core.Version>, is_win: bool) -> Vec<bloodwin_core.MigrationRule> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { AppError } {
+    let to_str = bloodwin_core.format_version(to_ver)
+    let mig_dir = find_migrations_dir(to_str, is_win)?
+    let entries = std.sys.Fs.list(mig_dir) catch {
+        e => fail AppError.Io { err: e },
+    }
+    let files: Vec<(bloodwin_core.Version, str)> = []
+    for i in 0..entries.len() {
+        let name = entries[i].name
+        if entries[i].kind is .File && name.starts_with("to-") && name.ends_with(".blood") && name.len() > 9 {
+            let ver_part = name[3..name.len() - 6].clone()
+            if (try bloodwin_core.parse_version(ver_part)).ok() is .Some(mv) {
+                let le_to = bloodwin_core.compare_version(mv, to_ver) <= 0i8
+                let gt_from = if from_ver is .Some(fv) {
+                    bloodwin_core.compare_version(mv, fv) > 0i8
+                } else {
+                    bloodwin_core.compare_version(mv, to_ver) == 0i8
+                }
+                if le_to && gt_from {
+                    files.push((mv, norm_path(std.path.join(mig_dir, name), is_win)))
+                }
+            }
+        }
+    }
+    // Insertion sort by ascending Blood Version
+    let n = files.len()
+    let i: u64 = 1
+    while i < n {
+        let j = i
+        while j > 0 && bloodwin_core.compare_version(files[j - 1].0, files[j].0) > 0i8 {
+            let tmp = files[j].clone()
+            files[j] = files[j - 1].clone()
+            files[j - 1] = tmp
+            j -= 1
+        }
+        i += 1
+    }
+
+    if files.is_empty() {
+        out_line("No bundled migration files matched target range (to v$to_str) in $mig_dir.")?
+        return []
+    }
+
+    let combined: Vec<bloodwin_core.MigrationRule> = []
+    for k in 0..files.len() {
+        let path = files[k].1
+        let raw = std.sys.Fs.read_text(path) catch {
+            std.sys.IoError { kind, path } => fail AppError.Io { err: std.sys.IoError { kind: kind, path: path } },
+            std.Malformed { .. } => fail AppError.Utf8,
+        }
+        let spec = bloodwin_core.parse_migration_file(raw) catch {
+            e => fail AppError.Parse { err: e },
+        }
+        out_line("Loaded ${spec.rules.len()} rule(s) from $path")?
+        for r in 0..spec.rules.len() {
+            combined.push(spec.rules[r].clone())
+        }
+        if spec.bridge {
+            out_line("Stopping cumulative load at bridge migration: $path")?
+            break
+        }
+    }
+    combined
+}
+
+fn ensure_clean_git_tree() needs { std.sys.Process } fails { AppError } {
+    if run_capture("git", ["status", "--porcelain"]) is .Some(out) {
+        if exit_is_ok(out.status) && !out.stdout.trim().is_empty() {
+            fail AppError.Message {
+                text: "Working tree has uncommitted changes. Commit first or pass --allow-dirty to run rewrite --apply.",
+            }
+        }
+    }
+}
+
+fn cmd_rewrite_list() -> u8 needs { std.sys.Stdio } fails { AppError } {
+    let passes = bloodwin_core.supported_rewrite_passes()
+    out_line("Supported bloodwin rewrite passes:")?
+    for i in 0..passes.len() {
+        out_line("  ${passes[i]}")?
+    }
+    0u8
+}
+
+priv fn cmd_rewrite(
+    to_version: Option<str>,
+    from_version: Option<str>,
+    pass_name: Option<str>,
+    rules_file: Option<str>,
+    apply: bool,
+    allow_dirty: bool,
+    in_dirs: [str],
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, bloodwin_win.WinPlatform } fails { AppError } {
+    let is_win = bloodwin_win.WinPlatform.is_windows()
+    if apply && !allow_dirty {
+        ensure_clean_git_tree()?
+    }
+
+    let resolved_from: Option<bloodwin_core.Version> = if from_version is .Some(fs) {
+        let fv = bloodwin_core.parse_version(fs) catch { e => fail AppError.Parse { err: e } }
+        .Some(fv)
+    } else if read_project_pin(is_win)? is .Some((_, pv)) {
+        .Some(pv)
+    } else {
+        .None
+    }
+
+    let rules: Vec<bloodwin_core.MigrationRule> = if pass_name is .Some(pname) {
+        if !bloodwin_core.is_supported_pass(pname) {
+            fail AppError.Message { text: "Unsupported rewrite pass '$pname'. Run `bloodwin rewrite --list`." }
+        }
+        [.Pass { name: pname.clone(), from_before: .None }]
+    } else if rules_file is .Some(rpath) {
+        let raw = std.sys.Fs.read_text(rpath) catch {
+            std.sys.IoError { kind, path } => fail AppError.Io { err: std.sys.IoError { kind: kind, path: path } },
+            std.Malformed { .. } => fail AppError.Utf8,
+        }
+        let spec = bloodwin_core.parse_migration_file(raw) catch {
+            e => fail AppError.Parse { err: e },
+        }
+        out_line("Loaded ${spec.rules.len()} rule(s) from $rpath")?
+        spec.rules
+    } else if to_version is .Some(ts) {
+        let tv = bloodwin_core.parse_version(ts) catch { e => fail AppError.Parse { err: e } }
+        load_rules_for_range(tv, resolved_from, is_win)?
+    } else {
+        []
+    }
+
+    let targets: Vec<str> = []
+    if in_dirs.is_empty() {
+        collect_blood_files_into(".", is_win, mut targets)?
+    } else {
+        for i in 0..in_dirs.len() {
+            collect_blood_files_into(in_dirs[i], is_win, mut targets)?
+        }
+    }
+    targets.sort()
+
+    let files_changed: u64 = 0
+    let total_edits: u64 = 0
+    let total_notes: u64 = 0
+
+    for i in 0..targets.len() {
+        let fpath = targets[i]
+        let before = std.sys.Fs.read_text(fpath) catch {
+            std.sys.IoError { kind, path } => fail AppError.Io { err: std.sys.IoError { kind: kind, path: path } },
+            std.Malformed { .. } => continue,
+        }
+        let res = bloodwin_core.apply_migration_rules(before, rules, resolved_from) catch {
+            e => fail AppError.Parse { err: e },
+        }
+        if res.edits > 0 && res.content != before {
+            files_changed += 1
+            total_edits += res.edits
+            if apply {
+                std.sys.write_text(fpath, res.content) catch {
+                    e => fail AppError.Io { err: e },
+                }
+                out_line("rewrote $fpath (${res.edits} edit(s))")?
+            } else {
+                let diff = bloodwin_core.format_line_diff(fpath, before, res.content)
+                if !diff.is_empty() {
+                    out_line(diff)?
+                }
+            }
+        }
+        for n in 0..res.notes.len() {
+            total_notes += 1
+            out_line("note: $fpath:${res.notes[n].line}: [${res.notes[n].symbol}] ${res.notes[n].message}")?
+        }
+    }
+
+    if apply && in_dirs.is_empty() {
+        if to_version is .Some(ts) {
+            let tv = bloodwin_core.parse_version(ts) catch { e => fail AppError.Parse { err: e } }
+            if find_nearest_manifest(is_win) is .Some(mpath) {
+                let old_m = std.sys.Fs.read_text(mpath) catch {
+                    std.sys.IoError { kind, path } => fail AppError.Io { err: std.sys.IoError { kind: kind, path: path } },
+                    std.Malformed { .. } => fail AppError.Utf8,
+                }
+                let new_m = bloodwin_core.set_toolchain_pin(old_m, tv) catch {
+                    e => fail AppError.Parse { err: e },
+                }
+                if new_m != old_m {
+                    std.sys.write_text(mpath, new_m) catch {
+                        e => fail AppError.Io { err: e },
+                    }
+                    out_line("bumped toolchain: \"$ts\" in $mpath")?
+                }
+            }
+        }
+    }
+
+    let mode_str = if apply { "applied" } else { "dry-run" }
+    out_line("rewrite ($mode_str): scanned ${targets.len()} file(s), $total_edits edit(s) across $files_changed file(s), $total_notes note(s)")?
+    if !apply && total_edits > 0 {
+        out_line("Re-run with --apply to write changes.")?
+    }
+    if apply {
+        out_line("Next: run `blood pkg update`, `blood lint --fix`, `blood check`, and `blood test`.")?
+    }
+    0u8
+}
+
 fn dispatch() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, bloodwin_win.WinPlatform } fails { AppError } {
     let args = std.os.args()
     let action = bloodwin_core.parse_cli_args(args) catch {
@@ -956,6 +1219,10 @@ fn dispatch() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.St
         .Install { target, repo, force } => { let _ = install_version(target, repo, force)?; 0u8 },
         .Use { version, global_default } => cmd_use(version, global_default)?,
         .Run { passthrough } => cmd_run(passthrough)?,
+        .RewriteList => cmd_rewrite_list()?,
+        .Rewrite { to_version, from_version, pass_name, rules_file, apply, allow_dirty, in_dirs } => {
+            cmd_rewrite(to_version, from_version, pass_name, rules_file, apply, allow_dirty, in_dirs)?
+        },
     }
 }
 

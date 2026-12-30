@@ -1,0 +1,935 @@
+namespace bloodwin_core
+
+/// Built-in idempotent Blood syntax rewrite passes supported on all OSes (Windows, Linux, macOS).
+pub fn supported_rewrite_passes() -> Vec<str> {
+    [
+        "namespace-semicolon",
+        "bare-match-variant",
+        "attribute-syntax",
+        "callable-type",
+        "drop-batches",
+    ]
+}
+
+pub fn is_supported_pass(name: str) -> bool {
+    name == "namespace-semicolon"
+        || name == "bare-match-variant"
+        || name == "attribute-syntax"
+        || name == "callable-type"
+        || name == "drop-batches"
+}
+
+pub enum MigrationRule {
+    Rename { from: str, to: str }
+    Note { symbol: str, message: str }
+    Replace { pattern: str, to: str }
+    Pass { name: str, from_before: Option<Version> }
+}
+
+pub struct MigrationSpec {
+    pub schema_version: u64
+    pub to_version: Option<Version>
+    pub bridge: bool
+    pub rules: Vec<MigrationRule>
+}
+
+pub struct NoteHit {
+    pub line: u64
+    pub symbol: str
+    pub message: str
+}
+
+pub struct RewriteResult {
+    pub content: str
+    pub edits: u64
+    pub notes: Vec<NoteHit>
+}
+
+@derive(Copy, Eq)
+pub enum TokenKind {
+    Whitespace
+    Comment
+    StringLit
+    CharLit
+    Ident
+    Punct
+}
+
+pub struct SourceToken {
+    pub kind: TokenKind
+    pub text: str
+    pub line: u64
+}
+
+/// Lossless token-safe Blood lexer: preserves every byte verbatim so comments and
+/// string/char literals are never mutated by syntax passes or symbol renames.
+pub fn lex_blood_source(src: str) -> Vec<SourceToken> {
+    let tokens: Vec<SourceToken> = []
+    let len = src.len()
+    let i: u64 = 0
+    let line: u64 = 1
+
+    while i < len {
+        let b = src.byte(i)
+        let nxt: u8 = if i + 1 < len { src.byte(i + 1) } else { 0u8 }
+
+        // Whitespace
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            let start = i
+            let start_line = line
+            while i < len {
+                let c = src.byte(i)
+                if c == 10u8 {
+                    line += 1
+                    i += 1
+                } else if c == 32u8 || c == 9u8 || c == 13u8 {
+                    i += 1
+                } else {
+                    break
+                }
+            }
+            tokens.push(SourceToken {
+                kind: .Whitespace,
+                text: src[start..i].clone(),
+                line: start_line,
+            })
+            continue
+        }
+
+        // Line comment: // ...
+        if b == 47u8 && nxt == 47u8 {
+            let start = i
+            let start_line = line
+            while i < len && src.byte(i) != 10u8 {
+                i += 1
+            }
+            tokens.push(SourceToken {
+                kind: .Comment,
+                text: src[start..i].clone(),
+                line: start_line,
+            })
+            continue
+        }
+
+        // Raw string literal: r"...", r#"..."#, r##"..."##
+        if b == 114u8 && (nxt == 34u8 || nxt == 35u8) {
+            let start = i
+            let start_line = line
+            let j = i + 1
+            let hashes: u64 = 0
+            while j < len && src.byte(j) == 35u8 {
+                hashes += 1
+                j += 1
+            }
+            if j < len && src.byte(j) == 34u8 {
+                j += 1
+                while j < len {
+                    let c = src.byte(j)
+                    if c == 10u8 {
+                        line += 1
+                    }
+                    if c == 34u8 {
+                        let k: u64 = 0
+                        while k < hashes && j + 1 + k < len && src.byte(j + 1 + k) == 35u8 {
+                            k += 1
+                        }
+                        if k == hashes {
+                            j = j + 1 + hashes
+                            break
+                        }
+                    }
+                    j += 1
+                }
+                i = j
+                tokens.push(SourceToken {
+                    kind: .StringLit,
+                    text: src[start..i].clone(),
+                    line: start_line,
+                })
+                continue
+            }
+        }
+
+        // C-string literal c"..." or triple-quoted / standard string literal "..."
+        if (b == 99u8 && nxt == 34u8) || b == 34u8 {
+            let start = i
+            let start_line = line
+            if b == 99u8 {
+                i += 1
+            }
+            // Triple-quoted string """..."""
+            if i + 2 < len && src.byte(i) == 34u8 && src.byte(i + 1) == 34u8 && src.byte(i + 2) == 34u8 {
+                i += 3
+                while i < len {
+                    let c = src.byte(i)
+                    if c == 10u8 {
+                        line += 1
+                    }
+                    if c == 34u8 && i + 2 < len && src.byte(i + 1) == 34u8 && src.byte(i + 2) == 34u8 {
+                        i += 3
+                        break
+                    }
+                    i += 1
+                }
+            } else {
+                i += 1
+                while i < len {
+                    let c = src.byte(i)
+                    if c == 10u8 {
+                        line += 1
+                    }
+                    if c == 92u8 && i + 1 < len {
+                        if src.byte(i + 1) == 10u8 {
+                            line += 1
+                        }
+                        i += 2
+                        continue
+                    }
+                    i += 1
+                    if c == 34u8 {
+                        break
+                    }
+                }
+            }
+            tokens.push(SourceToken {
+                kind: .StringLit,
+                text: src[start..i].clone(),
+                line: start_line,
+            })
+            continue
+        }
+
+        // Char literal: 'a', '\n', '\''
+        if b == 39u8 {
+            let start = i
+            let start_line = line
+            i += 1
+            while i < len {
+                let c = src.byte(i)
+                if c == 10u8 {
+                    line += 1
+                    break
+                }
+                if c == 92u8 && i + 1 < len {
+                    i += 2
+                    continue
+                }
+                i += 1
+                if c == 39u8 {
+                    break
+                }
+            }
+            tokens.push(SourceToken {
+                kind: .CharLit,
+                text: src[start..i].clone(),
+                line: start_line,
+            })
+            continue
+        }
+
+        // Raw identifier: r#ident
+        if b == 114u8 && nxt == 35u8 && i + 2 < len && is_ident_start_byte(src.byte(i + 2)) {
+            let start = i
+            let start_line = line
+            i += 2
+            while i < len && is_ident_continue_byte(src.byte(i)) {
+                i += 1
+            }
+            tokens.push(SourceToken {
+                kind: .Ident,
+                text: src[start..i].clone(),
+                line: start_line,
+            })
+            continue
+        }
+
+        // Identifier or number-like word
+        if is_ident_start_byte(b) {
+            let start = i
+            let start_line = line
+            i += 1
+            while i < len && is_ident_continue_byte(src.byte(i)) {
+                i += 1
+            }
+            tokens.push(SourceToken {
+                kind: .Ident,
+                text: src[start..i].clone(),
+                line: start_line,
+            })
+            continue
+        }
+
+        // Multi-char punctuation: ->, =>, .., ==, !=, <=, >=
+        if (b == 45u8 && nxt == 62u8)
+            || (b == 61u8 && nxt == 62u8)
+            || (b == 46u8 && nxt == 46u8)
+            || (b == 61u8 && nxt == 61u8)
+            || (b == 33u8 && nxt == 61u8)
+            || (b == 60u8 && nxt == 61u8)
+            || (b == 62u8 && nxt == 61u8)
+        {
+            tokens.push(SourceToken {
+                kind: .Punct,
+                text: src[i..i + 2].clone(),
+                line: line,
+            })
+            i += 2
+            continue
+        }
+
+        // Single-char punctuation / digit
+        tokens.push(SourceToken {
+            kind: .Punct,
+            text: src[i..i + 1].clone(),
+            line: line,
+        })
+        i += 1
+    }
+
+    tokens
+}
+
+priv fn is_ident_start_byte(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+}
+
+priv fn is_ident_continue_byte(b: u8) -> bool {
+    is_ident_start_byte(b) || (b >= 48u8 && b <= 57u8)
+}
+
+priv fn decode_blood_string_token(raw: str) -> str {
+    if raw.starts_with("r") {
+        let i: u64 = 1
+        while i < raw.len() && raw.byte(i) == 35u8 {
+            i += 1
+        }
+        let hashes = i - 1
+        if i < raw.len() && raw.byte(i) == 34u8 && raw.len() >= i + 2 + hashes {
+            return raw[i + 1..raw.len() - 1 - hashes].clone()
+        }
+        return raw.clone()
+    }
+    if raw.len() < 2 || raw.byte(0) != 34u8 {
+        return raw.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 1
+    let end = raw.len() - 1
+    while i < end {
+        let b = raw.byte(i)
+        if b == 92u8 && i + 1 < end {
+            let n = raw.byte(i + 1)
+            if n == 110u8 {
+                out.push_byte(10u8)
+            } else if n == 114u8 {
+                out.push_byte(13u8)
+            } else if n == 116u8 {
+                out.push_byte(9u8)
+            } else {
+                out.push_byte(n)
+            }
+            i += 2
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => raw.clone() }
+}
+
+priv fn next_sig(tokens: [SourceToken], start: u64) -> u64 {
+    let i = start
+    while i < tokens.len() {
+        let k = tokens[i].kind
+        if k != .Whitespace && k != .Comment {
+            return i
+        }
+        i += 1
+    }
+    tokens.len()
+}
+
+priv fn prev_sig(tokens: [SourceToken], idx: u64) -> Option<u64> {
+    if idx == 0 {
+        return .None
+    }
+    let i = idx - 1
+    while true {
+        let k = tokens[i].kind
+        if k != .Whitespace && k != .Comment {
+            return .Some(i)
+        }
+        if i == 0 {
+            return .None
+        }
+        i -= 1
+    }
+    .None
+}
+
+/// Parses an official Blood `Migration` DSL file (`to-X.Y.Z.blood`, schema_version 1).
+pub fn parse_migration_file(text: str) -> MigrationSpec fails { ParseError } {
+    let clean = strip_utf8_bom(text)
+    let tokens = lex_blood_source(clean)
+    let n = tokens.len()
+    let i = next_sig(tokens, 0)
+    if i >= n || tokens[i].kind != .Ident || tokens[i].text != "Migration" {
+        fail ParseError.Empty
+    }
+    i = next_sig(tokens, i + 1)
+    if i >= n || tokens[i].text != "{" {
+        fail ParseError.Empty
+    }
+    i = next_sig(tokens, i + 1)
+
+    let schema_ver: u64 = 0
+    let to_ver: Option<Version> = .None
+    let bridge = false
+    let rules: Vec<MigrationRule> = []
+
+    while i < n && tokens[i].text != "}" {
+        if tokens[i].text == "," {
+            i = next_sig(tokens, i + 1)
+            continue
+        }
+        if tokens[i].kind != .Ident {
+            i = next_sig(tokens, i + 1)
+            continue
+        }
+        let field = tokens[i].text.clone()
+        i = next_sig(tokens, i + 1)
+        if i >= n || tokens[i].text != ":" {
+            fail ParseError.Empty
+        }
+        i = next_sig(tokens, i + 1)
+        if i >= n {
+            fail ParseError.Empty
+        }
+
+        if field == "schema_version" {
+            let digits = std.bytes.Bytes.new()
+            while i < n && tokens[i].kind == .Punct && tokens[i].text.len() == 1 {
+                let c = tokens[i].text.byte(0)
+                if c >= 48u8 && c <= 57u8 {
+                    digits.push_byte(c)
+                    i += 1
+                } else {
+                    break
+                }
+            }
+            let ds = digits.to_str() catch { std.Malformed { .. } => fail ParseError.Empty }
+            schema_ver = std.num.parse_u64(ds) catch {
+                std.Malformed { .. } => fail ParseError.Empty,
+                std.Overflow { .. } => fail ParseError.Empty,
+            }
+            i = next_sig(tokens, i)
+        } else if field == "to" {
+            if tokens[i].kind != .StringLit {
+                fail ParseError.Empty
+            }
+            let raw_v = decode_blood_string_token(tokens[i].text)
+            to_ver = .Some(parse_version(raw_v)?)
+            i = next_sig(tokens, i + 1)
+        } else if field == "bridge" {
+            bridge = tokens[i].text == "true"
+            i = next_sig(tokens, i + 1)
+        } else if field == "rules" {
+            if tokens[i].text != "[" {
+                fail ParseError.Empty
+            }
+            i = next_sig(tokens, i + 1)
+            while i < n && tokens[i].text != "]" {
+                if tokens[i].text == "," {
+                    i = next_sig(tokens, i + 1)
+                    continue
+                }
+                if tokens[i].text != "." {
+                    i = next_sig(tokens, i + 1)
+                    continue
+                }
+                i = next_sig(tokens, i + 1)
+                if i >= n || tokens[i].kind != .Ident {
+                    fail ParseError.Empty
+                }
+                let variant = tokens[i].text.clone()
+                i = next_sig(tokens, i + 1)
+                if i >= n || tokens[i].text != "{" {
+                    fail ParseError.Empty
+                }
+                i = next_sig(tokens, i + 1)
+
+                let f_from = ""
+                let f_to = ""
+                let f_symbol = ""
+                let f_message = ""
+                let f_pattern = ""
+                let f_name = ""
+                let f_from_before: Option<Version> = .None
+
+                let brace_depth: u64 = 1
+                while i < n && brace_depth > 0 {
+                    if tokens[i].text == "}" {
+                        brace_depth -= 1
+                        i = next_sig(tokens, i + 1)
+                        break
+                    }
+                    if tokens[i].text == "," {
+                        i = next_sig(tokens, i + 1)
+                        continue
+                    }
+                    if tokens[i].kind == .Ident {
+                        let k = tokens[i].text.clone()
+                        i = next_sig(tokens, i + 1)
+                        if i < n && tokens[i].text == ":" {
+                            i = next_sig(tokens, i + 1)
+                            if i < n && tokens[i].kind == .StringLit {
+                                let v = decode_blood_string_token(tokens[i].text)
+                                if k == "from" { f_from = v }
+                                else if k == "to" { f_to = v }
+                                else if k == "symbol" { f_symbol = v }
+                                else if k == "message" { f_message = v }
+                                else if k == "pattern" { f_pattern = v }
+                                else if k == "name" { f_name = v }
+                                else if k == "from_before" { f_from_before = .Some(parse_version(v)?) }
+                                i = next_sig(tokens, i + 1)
+                            } else {
+                                // Skip enum value like `.Blood` or nested literal
+                                while i < n && tokens[i].text != "," && tokens[i].text != "}" {
+                                    i = next_sig(tokens, i + 1)
+                                }
+                            }
+                        }
+                    } else {
+                        i = next_sig(tokens, i + 1)
+                    }
+                }
+
+                if variant == "Rename" && !f_from.is_empty() && !f_to.is_empty() {
+                    rules.push(.Rename { from: f_from, to: f_to })
+                } else if variant == "Note" && !f_symbol.is_empty() {
+                    rules.push(.Note { symbol: f_symbol, message: f_message })
+                } else if variant == "Replace" && !f_pattern.is_empty() {
+                    rules.push(.Replace { pattern: f_pattern, to: f_to })
+                } else if variant == "Pass" && !f_name.is_empty() {
+                    rules.push(.Pass { name: f_name, from_before: f_from_before })
+                }
+            }
+            if i < n && tokens[i].text == "]" {
+                i = next_sig(tokens, i + 1)
+            }
+        } else {
+            // Skip unknown header field value
+            i = next_sig(tokens, i + 1)
+        }
+    }
+
+    if schema_ver != 1 {
+        fail ParseError.Empty
+    }
+    MigrationSpec {
+        schema_version: schema_ver,
+        to_version: to_ver,
+        bridge: bridge,
+        rules: rules,
+    }
+}
+
+priv fn render_tokens(tokens: [SourceToken], fallback: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..tokens.len() {
+        out.push_str(tokens[i].text)
+    }
+    out.to_str() catch { std.Malformed { .. } => fallback.clone() }
+}
+
+/// Applies `namespace-semicolon`: strips trailing `;` on `namespace a.b;` statements.
+pub fn pass_namespace_semicolon(src: str) -> (str, u64) {
+    let tokens = lex_blood_source(src)
+    let edits: u64 = 0
+    let i: u64 = 0
+    while i < tokens.len() {
+        if tokens[i].kind == .Ident && tokens[i].text == "namespace" {
+            let j = next_sig(tokens, i + 1)
+            while j < tokens.len() && (tokens[j].kind == .Ident || tokens[j].text == ".") {
+                j = next_sig(tokens, j + 1)
+            }
+            if j < tokens.len() && tokens[j].kind == .Punct && tokens[j].text == ";" {
+                tokens[j].text = ""
+                edits += 1
+                i = j + 1
+                continue
+            }
+        }
+        i += 1
+    }
+    (render_tokens(tokens, src), edits)
+}
+
+/// Applies `attribute-syntax`: converts `@attr(k = v)` to `@attr(k: v)` and `@attr()` to `@attr`.
+pub fn pass_attribute_syntax(src: str) -> (str, u64) {
+    let tokens = lex_blood_source(src)
+    let edits: u64 = 0
+    let i: u64 = 0
+    while i < tokens.len() {
+        if tokens[i].kind == .Punct && tokens[i].text == "@" {
+            let j = next_sig(tokens, i + 1)
+            while j < tokens.len() && (tokens[j].kind == .Ident || tokens[j].text == ".") {
+                j = next_sig(tokens, j + 1)
+            }
+            if j < tokens.len() && tokens[j].text == "(" {
+                let open_idx = j
+                let first_inside = next_sig(tokens, open_idx + 1)
+                if first_inside < tokens.len() && tokens[first_inside].text == ")" {
+                    // Empty parens `@attr()` -> `@attr`
+                    let k = open_idx
+                    while k <= first_inside {
+                        tokens[k].text = ""
+                        k += 1
+                    }
+                    edits += 1
+                    i = first_inside + 1
+                    continue
+                }
+                // Walk balanced parens and replace `ident =` with `ident:`
+                let depth: u64 = 1
+                let k = open_idx + 1
+                while k < tokens.len() && depth > 0 {
+                    if tokens[k].text == "(" {
+                        depth += 1
+                    } else if tokens[k].text == ")" {
+                        depth -= 1
+                        if depth == 0 {
+                            break
+                        }
+                    } else if depth == 1 && tokens[k].kind == .Ident {
+                        let eq_idx = next_sig(tokens, k + 1)
+                        if eq_idx < tokens.len() && tokens[eq_idx].kind == .Punct && tokens[eq_idx].text == "=" {
+                            // Remove space immediately before `=` if any so `k = v` -> `k: v`
+                            if eq_idx > k + 1 && tokens[eq_idx - 1].kind == .Whitespace {
+                                tokens[eq_idx - 1].text = ""
+                            }
+                            tokens[eq_idx].text = ":"
+                            edits += 1
+                        }
+                    }
+                    k += 1
+                }
+                i = k + 1
+                continue
+            }
+        }
+        i += 1
+    }
+    (render_tokens(tokens, src), edits)
+}
+
+/// Applies `bare-match-variant`: drops empty `{}` or `{ .. }` after `.Variant` in match/is/let patterns.
+pub fn pass_bare_match_variant(src: str) -> (str, u64) {
+    let tokens = lex_blood_source(src)
+    let edits: u64 = 0
+    let i: u64 = 0
+    while i < tokens.len() {
+        if tokens[i].kind == .Punct && tokens[i].text == "." {
+            let v_idx = next_sig(tokens, i + 1)
+            if v_idx < tokens.len() && tokens[v_idx].kind == .Ident && starts_uppercase(tokens[v_idx].text) {
+                let lb = next_sig(tokens, v_idx + 1)
+                if lb < tokens.len() && tokens[lb].text == "{" {
+                    let inside = next_sig(tokens, lb + 1)
+                    let rb: Option<u64> = if inside < tokens.len() && tokens[inside].text == "}" {
+                        .Some(inside)
+                    } else if inside < tokens.len() && tokens[inside].text == ".." {
+                        let after_dots = next_sig(tokens, inside + 1)
+                        if after_dots < tokens.len() && tokens[after_dots].text == "}" {
+                            .Some(after_dots)
+                        } else {
+                            .None
+                        }
+                    } else {
+                        .None
+                    }
+                    if rb is .Some(close_idx) {
+                        let after = next_sig(tokens, close_idx + 1)
+                        let is_pattern_context = after < tokens.len()
+                            && (tokens[after].text == "=>"
+                                || tokens[after].text == "|"
+                                || tokens[after].text == "else"
+                                || tokens[after].text == ")"
+                                || tokens[after].text == "if")
+                        if is_pattern_context {
+                            let k = v_idx + 1
+                            while k <= close_idx {
+                                tokens[k].text = ""
+                                k += 1
+                            }
+                            edits += 1
+                            i = close_idx + 1
+                            continue
+                        }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    (render_tokens(tokens, src), edits)
+}
+
+priv fn starts_uppercase(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    let b = s.byte(0)
+    b >= 65u8 && b <= 90u8
+}
+
+/// Applies `callable-type`: converts legacy `|A, B| -> R` / `|A| -> R` closure types to `(A, B) -> R` / `A -> R`.
+pub fn pass_callable_type(src: str) -> (str, u64) {
+    let tokens = lex_blood_source(src)
+    let edits: u64 = 0
+    let i: u64 = 0
+    while i < tokens.len() {
+        if tokens[i].kind == .Punct && tokens[i].text == "|" {
+            // Look ahead on same line for matching `|` immediately followed by `->`
+            let j = i + 1
+            let close_bar: Option<u64> = .None
+            let has_comma = false
+            let has_content = false
+            while j < tokens.len() && tokens[j].line == tokens[i].line {
+                if tokens[j].text == "|" {
+                    let after = next_sig(tokens, j + 1)
+                    if after < tokens.len() && tokens[after].text == "->" {
+                        close_bar = .Some(j)
+                    }
+                    break
+                }
+                if tokens[j].text == "," {
+                    has_comma = true
+                }
+                if tokens[j].kind != .Whitespace && tokens[j].kind != .Comment {
+                    has_content = true
+                }
+                j += 1
+            }
+            if close_bar is .Some(end_bar) {
+                if !has_content || has_comma {
+                    tokens[i].text = "("
+                    tokens[end_bar].text = ")"
+                } else {
+                    tokens[i].text = ""
+                    tokens[end_bar].text = ""
+                }
+                edits += 1
+                i = end_bar + 1
+                continue
+            }
+        }
+        i += 1
+    }
+    (render_tokens(tokens, src), edits)
+}
+
+/// Applies `drop-batches`: removes empty `batches: []` field lines from manifests.
+pub fn pass_drop_batches(src: str) -> (str, u64) {
+    let clean = strip_utf8_bom(src).replace("\r\n", "\n")
+    let lines = clean.lines()
+    let out = std.bytes.Bytes.new()
+    let edits: u64 = 0
+    for i in 0..lines.len() {
+        let trimmed = lines[i].trim()
+        if trimmed == "batches: []" || trimmed == "batches: []," {
+            edits += 1
+            continue
+        }
+        out.push_str(lines[i])
+        out.push_byte(10u8)
+    }
+    let res = out.to_str() catch { std.Malformed { .. } => clean }
+    (res, edits)
+}
+
+/// Runs a named built-in syntax pass on `src`.
+pub fn run_syntax_pass(pass_name: str, src: str) -> (str, u64) fails { ParseError } {
+    if pass_name == "namespace-semicolon" {
+        return pass_namespace_semicolon(src)
+    }
+    if pass_name == "attribute-syntax" {
+        return pass_attribute_syntax(src)
+    }
+    if pass_name == "bare-match-variant" {
+        return pass_bare_match_variant(src)
+    }
+    if pass_name == "callable-type" {
+        return pass_callable_type(src)
+    }
+    if pass_name == "drop-batches" {
+        return pass_drop_batches(src)
+    }
+    fail ParseError.InvalidCliArgs { message: "unsupported rewrite pass: $pass_name" }
+}
+
+/// Applies qualified `.Rename` rules and scans for `.Note` / `.Replace` matches in code tokens only.
+/// Never modifies comments or strings, and skips method calls (`x.method()`) when `from` is a single segment.
+pub fn apply_migration_rules(src: str, rules: [MigrationRule], from_ver: Option<Version>) -> RewriteResult fails { ParseError } {
+    let current = strip_utf8_bom(src).replace("\r\n", "\n")
+    let total_edits: u64 = 0
+
+    // 1. Apply any `.Pass` rules matching `from_before`
+    for r in 0..rules.len() {
+        if rules[r] is .Pass { name, from_before } {
+            if !is_supported_pass(name) {
+                continue
+            }
+            let should_run = if from_before is .Some(bound) {
+                if from_ver is .Some(fv) {
+                    compare_version(fv, bound) < 0i8
+                } else {
+                    true
+                }
+            } else {
+                true
+            }
+            if should_run {
+                let (next_src, n) = run_syntax_pass(name, current)?
+                current = next_src
+                total_edits += n
+            }
+        }
+    }
+
+    // 2. Apply qualified `.Rename` rules (longest `from` path wins) + collect `.Note` / `.Replace` hits
+    let tokens = lex_blood_source(current)
+    let notes: Vec<NoteHit> = []
+    let i: u64 = 0
+    while i < tokens.len() {
+        if tokens[i].kind != .Ident {
+            i += 1
+            continue
+        }
+        // Skip if preceded directly by `.` (either part of an already-checked chain or a method/field access)
+        let preceded_by_dot = if prev_sig(tokens, i) is .Some(p) {
+            tokens[p].text == "."
+        } else {
+            false
+        }
+        if preceded_by_dot {
+            i += 1
+            continue
+        }
+
+        // Collect contiguous qualified path chain: `ident.ident.ident`
+        let chain_indices: Vec<u64> = [i]
+        let chain_text = std.bytes.Bytes.new()
+        chain_text.push_str(tokens[i].text)
+        let cur = i
+        while cur + 2 < tokens.len()
+            && tokens[cur + 1].kind == .Punct
+            && tokens[cur + 1].text == "."
+            && tokens[cur + 2].kind == .Ident
+        {
+            chain_text.push_byte(46u8)
+            chain_text.push_str(tokens[cur + 2].text)
+            chain_indices.push(cur + 2)
+            cur += 2
+        }
+        let full_path = chain_text.to_str() catch {
+            std.Malformed { .. } => fail ParseError.Empty,
+        }
+        let line_no = tokens[i].line
+
+        // Check `.Rename` rules: find longest matching prefix of `full_path`
+        let best_len: u64 = 0
+        let best_to = ""
+        let best_segments: u64 = 0
+        for r in 0..rules.len() {
+            if rules[r] is .Rename { from, to } {
+                let matches_exact = full_path == from
+                let matches_prefix = full_path.starts_with(from)
+                    && full_path.len() > from.len()
+                    && full_path.byte(from.len()) == 46u8
+                if (matches_exact || matches_prefix) && from.len() > best_len {
+                    best_len = from.len()
+                    best_to = to.clone()
+                    best_segments = from.split(".").len()
+                }
+            }
+        }
+        if best_len > 0 && best_segments > 0 && best_segments <= chain_indices.len() {
+            let last_tok = chain_indices[best_segments - 1]
+            tokens[i].text = best_to
+            let k = i + 1
+            while k <= last_tok {
+                tokens[k].text = ""
+                k += 1
+            }
+            total_edits += 1
+        }
+
+        // Check `.Note` and `.Replace` rules against `full_path`
+        for r in 0..rules.len() {
+            match rules[r] {
+                .Note { symbol, message } => {
+                    let hit = full_path == symbol
+                        || (full_path.starts_with(symbol)
+                            && full_path.len() > symbol.len()
+                            && full_path.byte(symbol.len()) == 46u8)
+                    if hit {
+                        notes.push(NoteHit {
+                            line: line_no,
+                            symbol: symbol.clone(),
+                            message: message.clone(),
+                        })
+                    }
+                },
+                .Replace { pattern, to } => {
+                    // Extract leading qualified path prefix from pattern (e.g. `cache.old($x)` -> `cache.old`)
+                    let paren = pattern.find("(") catch { NotFound => pattern.len() }
+                    let head = pattern[0..paren].clone().trim()
+                    if !head.is_empty() && full_path == head {
+                        notes.push(NoteHit {
+                            line: line_no,
+                            symbol: head,
+                            message: "manual pattern replace: `$pattern` -> `$to`",
+                        })
+                    }
+                },
+                .Rename { .. } => {},
+                .Pass { .. } => {},
+            }
+        }
+
+        i = cur + 1
+    }
+
+    RewriteResult {
+        content: render_tokens(tokens, current),
+        edits: total_edits,
+        notes: notes,
+    }
+}
+
+/// Formats a compact unified-style line diff between `before` and `after` for `--dry-run`.
+pub fn format_line_diff(path: str, before: str, after: str) -> str {
+    if before == after {
+        return ""
+    }
+    let old_lines = before.replace("\r\n", "\n").lines()
+    let new_lines = after.replace("\r\n", "\n").lines()
+    let out = std.bytes.Bytes.new()
+    out.push_str("--- a/$path\n+++ b/$path\n")
+    let max_len = if old_lines.len() > new_lines.len() { old_lines.len() } else { new_lines.len() }
+    for i in 0..max_len {
+        let has_old = i < old_lines.len()
+        let has_new = i < new_lines.len()
+        let same = has_old && has_new && old_lines[i] == new_lines[i]
+        if !same {
+            let ln = i + 1
+            if has_old {
+                out.push_str("-$ln: ${old_lines[i]}\n")
+            }
+            if has_new {
+                out.push_str("+$ln: ${new_lines[i]}\n")
+            }
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => "(binary diff omitted)\n" }
+}
