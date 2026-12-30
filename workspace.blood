@@ -2,6 +2,9 @@ Workspace {
     toolchain: "0.0.28"
     members: [
         "packages/bloodwin_core"
+        "packages/bloodwin_bcrypt"
+        "packages/bloodwin_http"
+        "packages/bloodwin_ntfs"
         "packages/bloodwin_win"
         "apps/bloodwin"
     ]

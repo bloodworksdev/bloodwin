@@ -32,19 +32,8 @@ pub enum LongPathsState {
     Unknown
 }
 
-pub extern service NativeWin {
-    fn is_windows() -> i32 = "bw_is_windows"
-    fn host_platform() -> i32 = "bw_host_platform"
-    fn http_get_text(url: [u8], mut out: [u8], mut out_len: u64, mut status: u32) -> i32 = "bw_http_get_text"
-    fn http_download_file(url: [u8], dest: [u8], mut status: u32, mut written: u64) -> i32 = "bw_http_download_file"
-    fn sha256_file(path: [u8], mut out_hex: [u8]) -> i32 = "bw_sha256_file"
-    fn set_file_filetime(path: [u8], filetime_ticks: u64) -> i32 = "bw_set_file_filetime"
-    fn check_long_paths_enabled() -> i32 = "bw_check_long_paths_enabled"
-    fn create_junction(link: [u8], target: [u8]) -> i32 = "bw_create_junction"
-    fn read_junction_target(link: [u8], mut out: [u8], mut out_len: u64) -> i32 = "bw_read_junction_target"
-}
-
-/// High-level safe OS operations service (Windows native WinHTTP/BCrypt/NTFS + POSIX atomic symlinks; swappable `.Live` vs `.FakeUnsupported`).
+/// High-level safe OS operations facade composing `bloodwin_http`, `bloodwin_bcrypt`,
+/// and `bloodwin_ntfs` with zero duplicate C shims and swappable `.Live` / `.FakeUnsupported`.
 pub service WinPlatform {
     fn is_windows() -> bool
     fn host_platform_id() -> i32
@@ -57,93 +46,112 @@ pub service WinPlatform {
     fn read_junction_target(link_path: str) -> str fails { WinError }
 }
 
-priv fn map_code(rc: i32, status: u32) -> WinError {
-    if rc == -100 { return .UnsupportedPlatform }
-    if rc == -1 { return .InvalidArgument }
-    if rc == -2 { return .InvalidUtf8 }
-    if rc == -3 { return .NonHttpsUrl }
-    if rc == -4 { return .BufferTooSmall }
-    if rc == -5 || rc == -6 || rc == -7 || rc == -8 { return .HttpFailed { status: status, code: rc } }
-    if rc == -9 { return .FileIoFailed { code: rc } }
-    if rc == -10 { return .CryptoFailed { code: rc } }
-    if rc == -12 { return .NotJunction }
-    .ReparseFailed { code: rc }
+priv fn map_http_error(e: bloodwin_http.Error) -> WinError {
+    match e {
+        .InvalidArgument => .InvalidArgument,
+        .InvalidHeader => .InvalidArgument,
+        .InvalidUtf8 => .InvalidUtf8,
+        .NonHttpsUrl => .NonHttpsUrl,
+        .ResponseTooLarge => .BufferTooSmall,
+        .HttpStatus { status } => .HttpFailed { status: status, code: -8 },
+        .TransportFailed { status, code } => .HttpFailed { status: status, code: code },
+        .FileIoFailed => .FileIoFailed { code: -9 },
+        .UnsupportedPlatform => .UnsupportedPlatform,
+        .NotStubbed => .HttpFailed { status: 0u32, code: -7 },
+    }
 }
 
-pub layer Live: WinPlatform needs { NativeWin } {
+priv fn map_bcrypt_error(e: bloodwin_bcrypt.Error) -> WinError {
+    match e {
+        .InvalidArgument => .InvalidArgument,
+        .InvalidUtf8 => .InvalidUtf8,
+        .BufferTooSmall => .BufferTooSmall,
+        .FileIo { code } => .FileIoFailed { code: code },
+        .CryptoFailed { code } => .CryptoFailed { code: code },
+        .UnsupportedPlatform => .UnsupportedPlatform,
+        .NotStubbed => .CryptoFailed { code: -10 },
+    }
+}
+
+priv fn map_ntfs_error(e: bloodwin_ntfs.Error) -> WinError {
+    match e {
+        .InvalidArgument => .InvalidArgument,
+        .InvalidPath { .. } => .InvalidArgument,
+        .InvalidUtf8 => .InvalidUtf8,
+        .HasUtf8Bom => .InvalidArgument,
+        .HasCrlf => .InvalidArgument,
+        .BufferTooSmall => .BufferTooSmall,
+        .FileIo { code, .. } => .FileIoFailed { code: code },
+        .ReparseFailed { code } => .ReparseFailed { code: code },
+        .NotJunction => .NotJunction,
+        .ContractFailed { .. } => .FileIoFailed { code: -9 },
+        .UnsupportedPlatform => .UnsupportedPlatform,
+    }
+}
+
+priv fn map_long_paths(s: bloodwin_ntfs.LongPathsState) -> LongPathsState {
+    match s {
+        .Enabled => .Enabled,
+        .Disabled => .Disabled,
+        .Unknown => .Unknown,
+    }
+}
+
+/// Composed production layer backed by `bloodwin_http.Client`, `bloodwin_bcrypt.Crypto`,
+/// `bloodwin_ntfs.Ntfs`, and `std.sys.Fs`. Works identically against `.Live` or `.Memory` layers.
+pub layer Live: WinPlatform needs {
+    bloodwin_http.Client,
+    bloodwin_bcrypt.Crypto,
+    bloodwin_ntfs.Ntfs,
+    std.sys.Fs,
+} {
     fn is_windows() -> bool {
-        NativeWin.is_windows() == 1
+        bloodwin_ntfs.Ntfs.is_windows()
     }
 
     fn host_platform_id() -> i32 {
-        NativeWin.host_platform()
+        bloodwin_ntfs.Ntfs.host_platform_id()
     }
 
     fn http_get_text(url: str, max_bytes: u64) -> HttpTextResponse fails { WinError } {
-        let cap = if max_bytes == 0 { 1048576u64 } else { max_bytes }
-        let buf = Vec.filled<u8>(cap, 0u8)
-        let out_len: u64 = 0
-        let status: u32 = 0
-        let rc = NativeWin.http_get_text(url, mut buf.items.slice_mut(0, cap), mut out_len, mut status)
-        if rc != 0 {
-            fail map_code(rc, status)
+        let resp = bloodwin_http.get_text(url, max_bytes) catch {
+            e => fail map_http_error(e),
         }
-        let body = std.text.from_utf8_slice(buf.view_of()[0..out_len]) catch {
-            std.Malformed { .. } => fail WinError.InvalidUtf8,
-        }
-        HttpTextResponse { status: status, body: body }
+        HttpTextResponse { status: resp.status, body: resp.body }
     }
 
     fn http_download_file(url: str, dest_path: str) -> DownloadReport fails { WinError } {
-        let status: u32 = 0
-        let written: u64 = 0
-        let rc = NativeWin.http_download_file(url, dest_path, mut status, mut written)
-        if rc != 0 {
-            fail map_code(rc, status)
+        let dl = bloodwin_http.download_to_file(url, dest_path, 0) catch {
+            e => fail map_http_error(e),
         }
-        DownloadReport { status: status, bytes: written }
+        DownloadReport { status: dl.status, bytes: dl.bytes }
     }
 
     fn sha256_file(path: str) -> str fails { WinError } {
-        let hex_buf = Vec.filled<u8>(64, 0u8)
-        let rc = NativeWin.sha256_file(path, mut hex_buf.items.slice_mut(0, 64))
-        if rc != 0 {
-            fail map_code(rc, 0u32)
-        }
-        std.text.from_utf8(hex_buf) catch {
-            std.Malformed { .. } => fail WinError.InvalidUtf8,
+        bloodwin_bcrypt.Crypto.sha256_file(path) catch {
+            e => fail map_bcrypt_error(e),
         }
     }
 
     fn set_file_filetime(path: str, filetime_ticks: u64) fails { WinError } {
-        let rc = NativeWin.set_file_filetime(path, filetime_ticks)
-        if rc != 0 {
-            fail map_code(rc, 0u32)
+        bloodwin_ntfs.Ntfs.set_file_filetime(path, filetime_ticks) catch {
+            e => fail map_ntfs_error(e),
         }
     }
 
     fn long_paths_state() -> LongPathsState {
-        let v = NativeWin.check_long_paths_enabled()
-        if v == 1 { .Enabled } else if v == 0 { .Disabled } else { .Unknown }
+        map_long_paths(bloodwin_ntfs.Ntfs.long_paths_state())
     }
 
     fn create_junction(link_path: str, target_path: str) fails { WinError } {
-        let rc = NativeWin.create_junction(link_path, target_path)
-        if rc != 0 {
-            fail map_code(rc, 0u32)
+        bloodwin_ntfs.Ntfs.create_junction(link_path, target_path) catch {
+            e => fail map_ntfs_error(e),
         }
     }
 
     fn read_junction_target(link_path: str) -> str fails { WinError } {
-        let cap: u64 = 8192
-        let buf = Vec.filled<u8>(cap, 0u8)
-        let out_len: u64 = 0
-        let rc = NativeWin.read_junction_target(link_path, mut buf.items.slice_mut(0, cap), mut out_len)
-        if rc != 0 {
-            fail map_code(rc, 0u32)
-        }
-        std.text.from_utf8_slice(buf.view_of()[0..out_len]) catch {
-            std.Malformed { .. } => fail WinError.InvalidUtf8,
+        bloodwin_ntfs.Ntfs.read_junction_target(link_path) catch {
+            e => fail map_ntfs_error(e),
         }
     }
 }

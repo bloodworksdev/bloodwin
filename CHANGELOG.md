@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+Tested with **Blood `v0.0.28`**.
+
+### Added
+- `packages/bloodwin_bcrypt` (`caps: [.Fs, .Random]`, zero `.Net`): standalone Windows CNG (`BCrypt`) `Crypto` service with `.Live`, `.Memory` (deterministic test double), and `.Unsupported` layers covering SHA-256, SHA-512, HMAC-SHA256/512, `\\?\`-safe streaming file hashing, CSPRNG (`BCryptGenRandom`), and constant-time digest comparison.
+- `packages/bloodwin_http` (`caps: [.Net]` only, zero C filesystem I/O): standalone Windows `WinHTTP` HTTPS-only `Client` service with `.Live`, `.Memory`, and `.Unsupported` layers featuring Windows system root certificates, automatic corporate proxy, HTTPS-to-HTTP downgrade blocking, header CRLF injection guards, compiler-checked linear `StreamHandle`, and streaming `download_to_file` over caller's `std.sys.Fs` with automatic partial-file cleanup.
+- `packages/bloodwin_ntfs` (`caps: [.Fs]`): reusable Windows/NTFS regression test suite and `Ntfs` service (`.Live`, `.Memory`, `.Unsupported`) covering open-file sharing locks (`ERROR_SHARING_VIOLATION`), `\\?\` extended-length (>260 char) paths, non-ASCII + UTF-16 surrogate Unicode paths, `CRLF`/`LF`/UTF-8 BOM preservation & canonicalization, reserved Windows device names (`CON`, `NUL`, `AUX`, `PRN`, `COM1..9`, `LPT1..9`), case-insensitive collision detection, NTFS junctions, 100-ns `SetFileTime`, and `LongPathsEnabled`.
+
+### Changed
+- Refactored `packages/bloodwin_win` into a thin facade composing `bloodwin_bcrypt`, `bloodwin_http`, and `bloodwin_ntfs`, eliminating duplicate C shim code and enabling 100% in-memory testing of `WinPlatform.Live`.
+
 ## v0.1.0 (2026-12-30)
 
 Tested with **Blood `v0.0.28`**.

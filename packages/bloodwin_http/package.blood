@@ -1,0 +1,20 @@
+Package {
+    name: "bloodwin_http"
+    version: "0.1.0"
+    caps: [.Net]
+    test_caps: [.Env, .Fs, .Net]
+    ffi: Ffi {
+        symbols: [
+            "bwh_is_supported"
+            "bwh_open"
+            "bwh_read"
+            "bwh_close"
+        ]
+        common: Link {
+            c_sources: ["c/bloodwin_http.c"]
+        }
+        windows: Link {
+            libs: ["winhttp", "kernel32"]
+        }
+    }
+}

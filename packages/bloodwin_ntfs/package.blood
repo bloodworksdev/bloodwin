@@ -1,0 +1,31 @@
+Package {
+    name: "bloodwin_ntfs"
+    version: "0.1.0"
+    caps: [.Fs]
+    test_caps: [.Env, .Fs]
+    ffi: Ffi {
+        symbols: [
+            "bwn_is_windows"
+            "bwn_host_platform"
+            "bwn_check_long_paths_enabled"
+            "bwn_set_file_filetime"
+            "bwn_create_junction"
+            "bwn_read_junction_target"
+            "bwn_open_lock"
+            "bwn_close_lock"
+            "bwn_try_delete"
+            "bwn_try_rename"
+            "bwn_mkdir_long"
+            "bwn_write_file_long"
+            "bwn_read_file_long"
+            "bwn_remove_file_long"
+            "bwn_remove_dir_long"
+        ]
+        common: Link {
+            c_sources: ["c/bloodwin_ntfs.c"]
+        }
+        windows: Link {
+            libs: ["advapi32", "kernel32"]
+        }
+    }
+}

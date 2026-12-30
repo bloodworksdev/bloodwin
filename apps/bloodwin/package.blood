@@ -2,10 +2,13 @@ Package {
     name: "bloodwin"
     version: "0.1.0"
     entry: "bloodwin.main"
-    caps: [.Env, .Fs, .Net, .Process, .Stdio]
+    caps: [.Env, .Fs, .Net, .Process, .Random, .Stdio]
     deps: [
         Dep { name: "bloodwin_core", caps: [] }
-        Dep { name: "bloodwin_win", caps: [.Fs, .Net], allow_ffi: true }
+        Dep { name: "bloodwin_bcrypt", caps: [.Fs, .Random], allow_ffi: true }
+        Dep { name: "bloodwin_http", caps: [.Net], allow_ffi: true }
+        Dep { name: "bloodwin_ntfs", caps: [.Fs], allow_ffi: true }
+        Dep { name: "bloodwin_win", caps: [.Fs, .Net, .Random], allow_ffi: true }
         Dep { name: "zip", source: .Blood }
     ]
     windows: Windows {

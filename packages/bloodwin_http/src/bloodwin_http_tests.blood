@@ -1,0 +1,131 @@
+namespace bloodwin_http
+
+test "url, method, and header validators reject non-https and CRLF injection" {
+    validate_https_url("https://api.github.com/repos/anomalyco/blood/releases/latest")?
+    assert (try validate_https_url("http://example.com/")).is_err()
+    assert (try validate_https_url("https://")).is_err()
+    assert (try validate_https_url("https:///only-path")).is_err()
+    assert (try validate_https_url("https://example.com/bad space")).is_err()
+    assert (try validate_https_url("https://example.com/bad\r\ninject")).is_err()
+
+    validate_method("GET")?
+    validate_method("POST")?
+    assert (try validate_method("")).is_err()
+    assert (try validate_method("get")).is_err()
+    assert (try validate_method("GET\r\n")).is_err()
+
+    let ok_hdr = format_headers([
+        Header { name: "Accept", value: "application/json" },
+        Header { name: "X-Custom-Token", value: "abc_123" },
+    ])?
+    assert ok_hdr == "Accept: application/json\r\nX-Custom-Token: abc_123\r\n"
+
+    // Header injection & control characters must be refused
+    assert (try format_headers([Header { name: "X-Bad", value: "v\r\nInjected: 1" }])).is_err()
+    assert (try format_headers([Header { name: "Bad Name", value: "v" }])).is_err()
+    assert (try validate_user_agent("ok-agent/1.0")).is_ok()
+    assert (try validate_user_agent("bad\r\nagent")).is_err()
+}
+
+test "unsupported layer fails closed on every operation" {
+    provide { Unsupported } {
+        assert !Client.is_supported()
+        assert (try get_text("https://example.com/", 1024)).is_err()
+    }
+}
+
+test "memory layer handles GET, POST, response limits, degraded 200 HTML/invalid UTF-8, and download cleanup" {
+    provide { Memory, std.sys.MemFs } {
+        assert Client.is_supported()
+
+        // 1. Standard JSON GET
+        Memory.stub_text(
+            "GET",
+            "https://api.github.com/repos/anomalyco/blood/releases/latest",
+            200u32,
+            "application/json; charset=utf-8",
+            "{\"tag_name\":\"v0.0.28\"}",
+        )
+        let resp = get_text("https://api.github.com/repos/anomalyco/blood/releases/latest", 4096)?
+        assert resp.status == 200u32
+        assert resp.content_type == "application/json; charset=utf-8"
+        assert resp.body == "{\"tag_name\":\"v0.0.28\"}"
+        assert Memory.open_stream_count() == 0
+
+        // 2. Degraded 200 OK with unexpected text/html body preserves content_type for caller inspection
+        Memory.stub_text(
+            "GET",
+            "https://proxy.corp/api",
+            200u32,
+            "text/html",
+            "<html><body>Captive Portal</body></html>",
+        )
+        let html_resp = get_text("https://proxy.corp/api", 4096)?
+        assert html_resp.status == 200u32
+        assert html_resp.content_type == "text/html"
+        assert html_resp.body.contains("Captive Portal")
+
+        // 3. Invalid UTF-8 binary payload rejected by get_text, accepted by get_bytes
+        Memory.stub_bytes(
+            "GET",
+            "https://cdn.example/blob.bin",
+            200u32,
+            "application/octet-stream",
+            [255u8, 254u8, 0u8, 128u8],
+        )
+        assert (try get_text("https://cdn.example/blob.bin", 4096)).is_err()
+        let bin = get_bytes("https://cdn.example/blob.bin", 4096)?
+        assert bin.body.len() == 4
+        assert Memory.open_stream_count() == 0
+
+        // 4. Oversized response rejected cleanly with zero leaked stream handles
+        assert (try get_bytes("https://cdn.example/blob.bin", 2)).is_err()
+        assert Memory.open_stream_count() == 0
+
+        // 5. POST request records method and body length
+        Memory.stub_text("POST", "https://api.example/echo", 201u32, "text/plain", "created")
+        let post_req = Request.post("https://api.example/echo", std.bytes.of_str("payload"), "text/plain")
+        let post_resp = send(post_req)?
+        assert post_resp.status == 201u32
+        assert response_to_text(post_resp)?.body == "created"
+
+        // 6. Streaming download_to_file writes full payload to MemFs
+        std.sys.Fs.make_dir_all("/dl")?
+        let payload = std.bytes.of_str("bloodwin-streaming-download-body-1234567890")
+        Memory.stub_bytes("GET", "https://cdn.example/blood.zip", 200u32, "application/zip", payload.view_of())
+        let dl = download_to_file("https://cdn.example/blood.zip", "/dl/blood.zip", 0)?
+        assert dl.status == 200u32
+        assert dl.bytes == payload.len()
+        assert std.sys.Fs.read_text("/dl/blood.zip")? == "bloodwin-streaming-download-body-1234567890"
+        assert Memory.open_stream_count() == 0
+
+        // 7. Mid-stream network truncation deletes partial file and leaks zero streams
+        Memory.stub_truncated("GET", "https://cdn.example/corrupt.zip", 200u32, payload.view_of(), 8)
+        let trunc_res = try download_to_file("https://cdn.example/corrupt.zip", "/dl/corrupt.zip", 0)
+        assert trunc_res.is_err()
+        assert !(std.sys.Fs.exists("/dl/corrupt.zip")?)
+        assert Memory.open_stream_count() == 0
+
+        // 8. Non-2xx status fails download_to_file without creating destination file
+        Memory.stub_text("GET", "https://cdn.example/missing.zip", 404u32, "text/plain", "not found")
+        let nf_res = try download_to_file("https://cdn.example/missing.zip", "/dl/missing.zip", 0)
+        assert nf_res.is_err()
+        assert !(std.sys.Fs.exists("/dl/missing.zip")?)
+        assert Memory.open_stream_count() == 0
+
+        // 9. Verify request recording
+        let recs = Memory.recorded_requests()
+        assert recs.len() >= 8
+    }
+}
+
+test "live WinHTTP rejects non-HTTPS URLs fail-closed on Windows" {
+    provide { NativeHttp, Live } {
+        if !Client.is_supported() {
+            assert (try get_text("https://example.com/", 1024)).is_err()
+            return
+        }
+        assert (try get_text("http://example.com/", 1024)).is_err()
+        assert (try get_text("https://example.com/bad\r\npath", 1024)).is_err()
+    }
+}

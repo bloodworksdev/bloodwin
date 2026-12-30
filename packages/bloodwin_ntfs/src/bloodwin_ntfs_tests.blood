@@ -1,0 +1,153 @@
+namespace bloodwin_ntfs
+
+test "reserved windows device names, illegal chars, lookalikes, and UTF-16 segment limits" {
+    let bad = reserved_device_name_cases()
+    for i in 0..bad.len() {
+        assert (try validate_windows_segment(bad[i])).is_err()
+        assert (try validate_windows_rel_path("dir/${bad[i]}")).is_err()
+    }
+    let good = safe_lookalike_name_cases()
+    for i in 0..good.len() {
+        validate_windows_segment(good[i])?
+        validate_windows_rel_path("src/${good[i]}")?
+    }
+    assert is_reserved_device_name("CON")
+    assert is_reserved_device_name("con.txt")
+    assert is_reserved_device_name("NUL .tar.gz")
+    assert is_reserved_device_name("COM9")
+    assert is_reserved_device_name("lpt1.log")
+    assert !is_reserved_device_name("console.txt")
+    assert !is_reserved_device_name("com10")
+
+    // Surrogate emoji counts as 2 UTF-16 code units per character
+    assert utf16_code_unit_len("abc") == 3
+    assert utf16_code_unit_len("🚀") == 2
+    assert utf16_code_unit_len("café") == 4
+
+    // Reject drive prefix and absolute paths in relative validator
+    assert (try validate_windows_rel_path("C:\\Windows\\cmd.exe")).is_err()
+    assert (try validate_windows_rel_path("/etc/passwd")).is_err()
+    assert (try validate_windows_rel_path("a/../b")).is_err()
+}
+
+test "extended-length verbatim path normalization and long path generator" {
+    assert to_extended_win_path("C:\\Users\\demo\\file.txt")? == "\\\\?\\C:\\Users\\demo\\file.txt"
+    assert to_extended_win_path("C:/Users/demo/file.txt")? == "\\\\?\\C:\\Users\\demo\\file.txt"
+    assert to_extended_win_path("\\\\server\\share\\dir\\file.txt")? == "\\\\?\\UNC\\server\\share\\dir\\file.txt"
+    assert to_extended_win_path("\\\\?\\C:\\already\\verbatim.txt")? == "\\\\?\\C:\\already\\verbatim.txt"
+
+    assert (try to_extended_win_path("relative\\path.txt")).is_err()
+    assert (try to_extended_win_path("C:\\a\\..\\b.txt")).is_err()
+    assert (try to_extended_win_path("")).is_err()
+
+    let long_rel = build_long_rel_path(320)
+    assert long_rel.len() >= 320
+    validate_windows_rel_path(long_rel)?
+}
+
+test "CRLF, LF, mixed, and UTF-8 BOM detection and canonicalization" {
+    let cases = line_ending_cases()
+    for i in 0..cases.len() {
+        let c = cases[i]
+        assert detect_line_ending(c.raw_bytes.view_of()) == c.expected_ending
+        assert has_utf8_bom(c.raw_bytes.view_of()) == c.expected_has_bom
+        let norm = normalize_lf_no_bom(c.raw_bytes.view_of())?
+        assert_lf_no_bom(norm.view_of())?
+        assert std.text.from_utf8(norm)? == c.expected_lf_text
+    }
+    assert (try assert_lf_no_bom(std.bytes.of_str("a\r\nb").view_of())).is_err()
+    assert (try assert_lf_no_bom([239u8, 187u8, 191u8, 97u8])).is_err()
+    assert (try normalize_lf_no_bom([255u8, 254u8])).is_err()
+}
+
+test "case-insensitive path collision detector catches NTFS hazards" {
+    let cols = detect_case_collisions([
+        "README.md",
+        "src/Main.blood",
+        "readme.md",
+        "src\\main.blood",
+        "src/other.blood",
+    ])
+    assert cols.len() == 2
+    assert cols[0].first == "README.md"
+    assert cols[0].second == "readme.md"
+    assert cols[1].first == "src/Main.blood"
+    assert cols[1].second == "src/main.blood"
+
+    assert detect_case_collisions(["a.txt", "b.txt", "dir/a.txt"]).is_empty()
+}
+
+test "unsupported layer reports unsupported cleanly" {
+    provide { Unsupported } {
+        assert !Ntfs.is_windows()
+        assert Ntfs.host_platform_id() == 0
+        assert Ntfs.long_paths_state() == .Unknown
+        assert Ntfs.try_delete("x") == .Unsupported
+        assert Ntfs.try_rename("a", "b", true) == .Unsupported
+        let open_unsupported = try {
+            let lk = Ntfs.open_lock("x", .Exclusive)?
+            Ntfs.close_lock(move lk)
+            false
+        } catch {
+            Error.UnsupportedPlatform => true,
+            other => fail other,
+        }
+        assert open_unsupported
+    }
+}
+
+test "memory NTFS layer simulates sharing violations, case-insensitive keys, junctions, and long paths" {
+    provide { Memory } {
+        assert Ntfs.is_windows()
+        assert Ntfs.long_paths_state() == .Enabled
+        Memory.set_long_paths(.Disabled)
+        assert Ntfs.long_paths_state() == .Disabled
+
+        Memory.seed_file("C:\\work\\Report.txt", std.bytes.of_str("v1").view_of())
+        let lock = Ntfs.open_lock("c:/work/report.txt", .Exclusive)?
+        assert Memory.active_lock_count() == 1
+        assert Ntfs.try_delete("C:\\work\\REPORT.TXT") == .SharingViolation
+        assert Ntfs.try_rename("C:\\work\\Report.txt", "C:\\work\\Report2.txt", true) == .SharingViolation
+        Ntfs.close_lock(move lock)
+        assert Memory.active_lock_count() == 0
+
+        assert Ntfs.try_rename("C:\\work\\Report.txt", "C:\\work\\Report2.txt", true) == .Renamed
+        assert Ntfs.try_delete("C:\\work\\report2.txt") == .Deleted
+        assert Ntfs.try_delete("C:\\work\\report2.txt") == .NotFound
+
+        Ntfs.create_junction("C:\\blood\\current", "C:\\blood\\toolchains\\v0.0.28")?
+        assert Ntfs.read_junction_target("C:\\blood\\CURRENT")? == "C:\\blood\\toolchains\\v0.0.28"
+    }
+}
+
+test "live NTFS full regression contract suite (locks, >260 paths, Unicode/surrogates, CRLF/BOM, reserved/case, junctions)" {
+    provide { std.sys.Host, NativeNtfs, Live } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-ntfs-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+
+        // Full reusable contract suite (Windows-native checks auto-gate on Ntfs.is_windows();
+        // Unicode, CRLF/BOM, and reserved-name checks run across Windows, Linux, and macOS).
+        run_all_contracts(root)?
+
+        // Junction / atomic symlink swap round-trip including Unicode directory target
+        let target_a = std.path.join(root, "v0.0.27-café")
+        let target_b = std.path.join(root, "v0.0.28-🚀")
+        let link = std.path.join(root, "current")
+        std.sys.Fs.make_dir_all(target_a)?
+        std.sys.Fs.make_dir_all(target_b)?
+
+        Ntfs.create_junction(link, target_a)?
+        assert Ntfs.read_junction_target(link)?.ends_with("v0.0.27-café")
+
+        Ntfs.create_junction(link, target_b)?
+        assert Ntfs.read_junction_target(link)?.ends_with("v0.0.28-🚀")
+        assert std.sys.Fs.exists(target_a)?
+
+        if Ntfs.is_windows() {
+            let f = std.path.join(root, "mtime-check.txt")
+            std.sys.write_text(f, "ok")?
+            Ntfs.set_file_filetime(f, 133801632000000000u64)?
+        }
+    }
+}

@@ -37,8 +37,26 @@ Cross-platform (Windows-first) toolchain manager, verified updater, and environm
 | Package | Role | `caps` | FFI |
 |---|---|---|---|
 | `packages/bloodwin_core` | Pure parsing, SemVer, manifest pin editor, `SHA256SUMS.txt`, GitHub JSON, Zip-Slip & reserved-name guards, `.blood-proof-mtimes`, `Migration` (`to-*.blood`) parser, lossless token-safe Blood rewriter & diff engine, CLI args | `[]` | None (`blood test --engine vm`) |
-| `packages/bloodwin_win` | Safe `WinPlatform` `service` (`.Live` + `.FakeUnsupported` layers) over tiny auditable C11 Windows SDK shims (`winhttp`, `bcrypt`, `advapi32`, `kernel32`; zero `std.Unsafe`) | `[.Fs, .Net]` | Yes (`c/bloodwin_win.c`) |
-| `apps/bloodwin` | Executable CLI (`bloodwin.exe`) combining `bloodwin_core`, `bloodwin_win`, and official Blood `zip` | `[.Env, .Fs, .Net, .Process, .Stdio]` | Via `bloodwin_win` |
+| `packages/bloodwin_bcrypt` | Reusable Windows CNG (`BCrypt`) `Crypto` service (`.Live`, `.Memory`, `.Unsupported`): SHA-256, SHA-512, HMAC-SHA256/512, `\\?\`-safe streaming file hashing, CSPRNG, constant-time compare (zero `.Net` cap, zero `std.Unsafe`) | `[.Fs, .Random]` | Yes (`c/bloodwin_bcrypt.c` -> `bcrypt`, `kernel32`) |
+| `packages/bloodwin_http` | Reusable Windows `WinHTTP` HTTPS-only `Client` service (`.Live`, `.Memory`, `.Unsupported`): Windows cert store, automatic system proxy, downgrade-redirect block, linear `StreamHandle`, streaming `download_to_file` over caller's `std.sys.Fs` (zero `.Fs` cap in C, zero `std.Unsafe`) | `[.Net]` | Yes (`c/bloodwin_http.c` -> `winhttp`, `kernel32`) |
+| `packages/bloodwin_ntfs` | Reusable Windows/NTFS regression test kit & `Ntfs` service (`.Live`, `.Memory`, `.Unsupported`): open-file sharing locks (`ERROR_SHARING_VIOLATION`), `\\?\` long paths (`>260`), non-ASCII + UTF-16 surrogate Unicode paths, `CRLF`/`LF`/BOM preservation, reserved Windows device names, case-insensitive collision checks, junctions, 100-ns `SetFileTime`, `LongPathsEnabled` | `[.Fs]` | Yes (`c/bloodwin_ntfs.c` -> `advapi32`, `kernel32`) |
+| `packages/bloodwin_win` | Composed `WinPlatform` facade delegating cleanly to `bloodwin_http`, `bloodwin_bcrypt`, and `bloodwin_ntfs` (zero duplicate C code) | `[.Fs, .Net, .Random]` | Via workspace deps |
+| `apps/bloodwin` | Executable CLI (`bloodwin.exe`) combining `bloodwin_core`, `bloodwin_win` (and underlying OS packages), and official Blood `zip` | `[.Env, .Fs, .Net, .Process, .Random, .Stdio]` | Via OS packages |
+
+## Reusing OS-Native Packages in Other Blood Projects
+
+Each Windows OS package isolates its own minimal capabilities and tiny Windows SDK C11 shim (`allow_ffi: true`, zero `std.Unsafe`, zero third-party deps), with deterministic `.Memory` / `.Unsupported` layers for cross-OS CI:
+
+```sh
+# OS-native Windows CNG hashing / HMAC / CSPRNG (zero .Net capability)
+blood pkg add github:bloodworksdev/bloodwin@main --path packages/bloodwin_bcrypt --caps Fs,Random --allow-ffi
+
+# OS-native Windows WinHTTP HTTPS-only client (system certs + corporate proxy, caps: [.Net] only)
+blood pkg add github:bloodworksdev/bloodwin@main --path packages/bloodwin_http --caps Net --allow-ffi
+
+# Reusable Windows/NTFS regression test fixtures & contracts (add to test_deps)
+blood pkg add github:bloodworksdev/bloodwin@main --path packages/bloodwin_ntfs --test --caps Fs --allow-ffi
+```
 
 ## Building from Source (Windows)
 
@@ -59,7 +77,7 @@ Tracked publicly on the [bloodworksdev Roadmap](https://github.com/orgs/bloodwor
 - `[WIN-01]` (`v0.1.0`, shipped): Cross-platform (Windows-first) toolchain manager, project pinning, verified updater, and `doctor` CLI
 - `[WIN-02]` (`v0.1.0`, shipped): Cross-platform `bloodwin rewrite` migration assistant reading official `to-*.blood` rules
 - `[WIN-04]` (`v0.1.0` follow-up): Backfill `macos-arm64` release archive and re-enable macOS tag releases once GitHub Actions macOS runner incident resolves
-- `[WIN-03]` (upcoming): Windows/NTFS regression test suite and reusable OS-native packages
+- `[WIN-03]` (shipped on `main`): Reusable Windows/NTFS regression test suite (`bloodwin_ntfs`) and standalone OS-native `bloodwin_bcrypt` + `bloodwin_http` packages
 
 ## License
 

@@ -8,8 +8,69 @@ test "fake layer works deterministically without OS calls" {
     }
 }
 
+test "composed Live facade works 100 percent in memory with Memory layers" {
+    provide {
+        std.sys.MemFs,
+        bloodwin_http.Memory,
+        bloodwin_bcrypt.Memory,
+        bloodwin_ntfs.Memory,
+        Live,
+    } {
+        assert WinPlatform.is_windows()
+        assert WinPlatform.long_paths_state() == .Enabled
+
+        bloodwin_http.Memory.stub_text(
+            "GET",
+            "https://api.github.com/repos/anomalyco/blood/releases/latest",
+            200u32,
+            "application/json",
+            "{\"tag_name\":\"v0.0.28\"}",
+        )
+        let txt = WinPlatform.http_get_text(
+            "https://api.github.com/repos/anomalyco/blood/releases/latest",
+            4096,
+        )?
+        assert txt.status == 200u32
+        assert txt.body.contains("v0.0.28")
+
+        std.sys.Fs.make_dir_all("/stage")?
+        bloodwin_http.Memory.stub_bytes(
+            "GET",
+            "https://github.com/anomalyco/blood/releases/download/v0.0.28/blood.zip",
+            200u32,
+            "application/zip",
+            b"abc",
+        )
+        let dl = WinPlatform.http_download_file(
+            "https://github.com/anomalyco/blood/releases/download/v0.0.28/blood.zip",
+            "/stage/blood.zip",
+        )?
+        assert dl.bytes == 3
+        assert std.sys.Fs.read_text("/stage/blood.zip")? == "abc"
+
+        bloodwin_bcrypt.Memory.set_file_sha256(
+            "/stage/blood.zip",
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        )
+        assert WinPlatform.sha256_file("/stage/blood.zip")?
+            == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+
+        WinPlatform.create_junction("/blood/current", "/blood/toolchains/v0.0.28")?
+        assert WinPlatform.read_junction_target("/blood/current")? == "/blood/toolchains/v0.0.28"
+    }
+}
+
 test "live os link swap roundtrip works on Windows (NTFS junction) and POSIX (atomic symlink)" {
-    provide { std.sys.Host, NativeWin, Live } {
+    provide {
+        std.sys.Host,
+        bloodwin_bcrypt.NativeBcrypt,
+        bloodwin_bcrypt.Live,
+        bloodwin_http.NativeHttp,
+        bloodwin_http.Live,
+        bloodwin_ntfs.NativeNtfs,
+        bloodwin_ntfs.Live,
+        Live,
+    } {
         assert WinPlatform.host_platform_id() >= 1
 
         let tmp = std.r#test.TempDir.with_prefix("bloodwin-link-")?
@@ -26,7 +87,6 @@ test "live os link swap roundtrip works on Windows (NTFS junction) and POSIX (at
         let got_a = WinPlatform.read_junction_target(link)?
         assert got_a.ends_with("v0.0.27")
 
-        // Replacing an existing link must succeed atomically without deleting target_a
         WinPlatform.create_junction(link, target_b)?
         let got_b = WinPlatform.read_junction_target(link)?
         assert got_b.ends_with("v0.0.28")
@@ -34,18 +94,25 @@ test "live os link swap roundtrip works on Windows (NTFS junction) and POSIX (at
     }
 }
 
-test "live windows bcrypt sha256, non-https rejection, and 100ns filetime" {
-    provide { std.sys.Host, NativeWin, Live } {
+test "live windows bcrypt sha256 (including >260 long path), non-https rejection, and 100ns filetime" {
+    provide {
+        std.sys.Host,
+        bloodwin_bcrypt.NativeBcrypt,
+        bloodwin_bcrypt.Live,
+        bloodwin_http.NativeHttp,
+        bloodwin_http.Live,
+        bloodwin_ntfs.NativeNtfs,
+        bloodwin_ntfs.Live,
+        Live,
+    } {
         if !WinPlatform.is_windows() {
             assert (try WinPlatform.sha256_file("x")).is_err()
             return
         }
 
-        // 1. Plain http:// must be refused fail-closed
         let non_https = try WinPlatform.http_get_text("http://example.com/", 1024)
         assert non_https.is_err()
 
-        // 2. Real BCrypt SHA-256 against NIST known vector ("abc")
         let tmp = std.r#test.TempDir.with_prefix("bloodwin-win-")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let root = tmp.path()
@@ -54,7 +121,26 @@ test "live windows bcrypt sha256, non-https rejection, and 100ns filetime" {
         let digest = WinPlatform.sha256_file(sample)?
         assert digest == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
 
-        // 3. Real SetFileTime restoration (exact 100-ns FILETIME: 2025-01-01T00:00:00Z)
         WinPlatform.set_file_filetime(sample, 133801632000000000u64)?
+
+        // Cross-package check: BCrypt hashes a >300-char file created via NTFS \\?\ long-path helpers
+        let rel_long = bloodwin_ntfs.build_long_rel_path(310)
+        let long_file = std.path.join(root, rel_long).replace("/", "\\")
+        let long_dir = std.path.parent_in(.Windows, long_file)?
+        bloodwin_ntfs.Ntfs.make_dir_long(long_dir)?
+        bloodwin_ntfs.Ntfs.write_file_long(long_file, b"abc")?
+        let long_digest = WinPlatform.sha256_file(long_file)?
+        assert long_digest == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        bloodwin_ntfs.Ntfs.remove_file_long(long_file)?
+        let cur = long_dir
+        let root_norm = root.replace("/", "\\")
+        while cur.len() > root_norm.len() {
+            bloodwin_ntfs.Ntfs.remove_dir_long(cur)?
+            let parent = std.path.parent_in(.Windows, cur) catch { NotFound => break }
+            if parent == cur {
+                break
+            }
+            cur = parent
+        }
     }
 }

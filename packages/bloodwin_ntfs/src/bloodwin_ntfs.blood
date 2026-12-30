@@ -1,0 +1,1142 @@
+namespace bloodwin_ntfs
+
+pub const WIN32_ERROR_FILE_NOT_FOUND: u32 = 2u32
+pub const WIN32_ERROR_PATH_NOT_FOUND: u32 = 3u32
+pub const WIN32_ERROR_ACCESS_DENIED: u32 = 5u32
+pub const WIN32_ERROR_SHARING_VIOLATION: u32 = 32u32
+pub const WIN32_ERROR_ALREADY_EXISTS: u32 = 183u32
+
+@derive(Eq)
+pub enum Error {
+    InvalidArgument
+    InvalidPath { reason: str }
+    InvalidUtf8
+    HasUtf8Bom
+    HasCrlf
+    BufferTooSmall
+    FileIo { code: i32, win32: u32 }
+    ReparseFailed { code: i32 }
+    NotJunction
+    ContractFailed { detail: str }
+    UnsupportedPlatform
+}
+
+@derive(Copy, Eq)
+pub enum LongPathsState {
+    Enabled
+    Disabled
+    Unknown
+}
+
+@derive(Copy, Eq)
+pub enum ShareMode {
+    Exclusive
+    ShareRead
+    ShareReadWrite
+    ShareAll
+}
+
+@derive(Copy, Eq)
+pub enum DeleteOutcome {
+    Deleted
+    NotFound
+    SharingViolation
+    AccessDenied
+    OsError { code: u32 }
+    Unsupported
+}
+
+@derive(Copy, Eq)
+pub enum RenameOutcome {
+    Renamed
+    NotFound
+    AlreadyExists
+    SharingViolation
+    AccessDenied
+    OsError { code: u32 }
+    Unsupported
+}
+
+@derive(Copy, Eq)
+pub enum LineEnding {
+    None
+    Lf
+    Crlf
+    Mixed
+}
+
+pub struct UnicodePathCase {
+    pub label: str
+    pub dir_name: str
+    pub file_name: str
+    pub content: str
+}
+
+pub struct LineEndingCase {
+    pub label: str
+    pub raw_bytes: Vec<u8>
+    pub expected_ending: LineEnding
+    pub expected_has_bom: bool
+    pub expected_lf_text: str
+}
+
+pub struct CaseCollision {
+    pub first: str
+    pub second: str
+}
+
+/// Compiler-checked linear NTFS open-file lock handle. Must be released via `Ntfs.close_lock`.
+pub linear struct FileLock {
+    priv id: u64
+}
+
+// ============================================================================
+// Pure Reusable Windows / NTFS Validators & Regression Fixtures
+// ============================================================================
+
+/// Returns true if `segment` is a reserved Windows DOS device name (`CON`, `PRN`, `AUX`, `NUL`,
+/// `COM1`..`COM9`, `LPT1`..`LPT9`), case-insensitively, including extensions (`CON.txt`) and
+/// trailing spaces before the extension (`CON .txt`).
+pub fn is_reserved_device_name(segment: str) -> bool {
+    let dot_idx = segment.find(".") catch { NotFound => segment.len() }
+    let stem = segment[0..dot_idx].clone()
+    let end = stem.len()
+    while end > 0 && stem.byte(end - 1) == 32u8 {
+        end -= 1
+    }
+    let clean = ascii_upper_str(stem[0..end].clone())
+    clean == "CON"
+        || clean == "PRN"
+        || clean == "AUX"
+        || clean == "NUL"
+        || clean == "COM1"
+        || clean == "COM2"
+        || clean == "COM3"
+        || clean == "COM4"
+        || clean == "COM5"
+        || clean == "COM6"
+        || clean == "COM7"
+        || clean == "COM8"
+        || clean == "COM9"
+        || clean == "LPT1"
+        || clean == "LPT2"
+        || clean == "LPT3"
+        || clean == "LPT4"
+        || clean == "LPT5"
+        || clean == "LPT6"
+        || clean == "LPT7"
+        || clean == "LPT8"
+        || clean == "LPT9"
+}
+
+priv fn ascii_upper_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 97u8 && b <= 122u8 {
+            out.push_byte(b - 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+/// Counts UTF-16 code units of a valid UTF-8 string (NTFS segment limit is 255 UTF-16 code units).
+pub fn utf16_code_unit_len(s: str) -> u64 {
+    let units: u64 = 0
+    for c in s.chars() {
+        let cp: u32 = c
+        units += if cp > 65535u32 { 2u64 } else { 1u64 }
+    }
+    units
+}
+
+/// Validates a single Windows/NTFS filename or directory component.
+pub fn validate_windows_segment(segment: str) fails { Error } {
+    if segment.is_empty() {
+        fail Error.InvalidPath { reason: "empty segment" }
+    }
+    if segment == "." || segment == ".." {
+        fail Error.InvalidPath { reason: "dot traversal segment" }
+    }
+    if segment.ends_with(" ") || segment.ends_with(".") {
+        fail Error.InvalidPath { reason: "trailing dot or space" }
+    }
+    for i in 0..segment.len() {
+        let b = segment.byte(i)
+        if b < 32u8 {
+            fail Error.InvalidPath { reason: "control character" }
+        }
+        if b == 60u8 || b == 62u8 || b == 58u8 || b == 34u8 || b == 47u8 || b == 92u8 || b == 124u8 || b == 63u8 || b == 42u8 {
+            fail Error.InvalidPath { reason: "forbidden windows character" }
+        }
+    }
+    if is_reserved_device_name(segment) {
+        fail Error.InvalidPath { reason: "reserved windows device name" }
+    }
+    if utf16_code_unit_len(segment) > 255u64 {
+        fail Error.InvalidPath { reason: "exceeds 255 UTF-16 code units" }
+    }
+}
+
+/// Validates a relative path intended to be portable onto Windows/NTFS filesystems.
+pub fn validate_windows_rel_path(rel_path: str) fails { Error } {
+    if rel_path.is_empty() {
+        fail Error.InvalidPath { reason: "empty path" }
+    }
+    if rel_path.starts_with("/") || rel_path.starts_with("\\") {
+        fail Error.InvalidPath { reason: "absolute path" }
+    }
+    if rel_path.len() >= 2 && rel_path.byte(1) == 58u8 {
+        fail Error.InvalidPath { reason: "drive prefix" }
+    }
+    let norm = rel_path.replace("\\", "/")
+    let parts = norm.split("/")
+    let count: u64 = 0
+    for i in 0..parts.len() {
+        let seg = parts[i]
+        if seg.is_empty() {
+            continue
+        }
+        validate_windows_segment(seg)?
+        count += 1
+    }
+    if count == 0 {
+        fail Error.InvalidPath { reason: "no path segments" }
+    }
+}
+
+/// Promotes an absolute Windows path (`C:\...` or `\\server\share\...`) to a verbatim `\\?\`
+/// extended-length path for >260-character NTFS safety. Rejects relative paths and `..` segments.
+pub fn to_extended_win_path(path: str) -> str fails { Error } {
+    if path.is_empty() {
+        fail Error.InvalidPath { reason: "empty path" }
+    }
+    for i in 0..path.len() {
+        if path.byte(i) == 0u8 {
+            fail Error.InvalidPath { reason: "embedded NUL" }
+        }
+    }
+    if path.starts_with("\\\\?\\") || path.starts_with("\\\\.\\") {
+        return path.clone()
+    }
+    let back = path.replace("/", "\\")
+    let parts = back.split("\\")
+    for i in 0..parts.len() {
+        if parts[i] == "." || parts[i] == ".." {
+            fail Error.InvalidPath { reason: "unnormalized dot segment in verbatim path" }
+        }
+    }
+    if back.starts_with("\\\\") && back.len() > 2 {
+        let rest = back[2..back.len()].clone()
+        return "\\\\?\\UNC\\$rest"
+    }
+    if back.len() >= 3 && back.byte(1) == 58u8 && back.byte(2) == 92u8 {
+        let d = back.byte(0)
+        let is_drive = (d >= 65u8 && d <= 90u8) || (d >= 97u8 && d <= 122u8)
+        if is_drive {
+            return "\\\\?\\$back"
+        }
+    }
+    fail Error.InvalidPath { reason: "path must be drive-absolute or UNC" }
+}
+
+/// Builds a deterministic nested relative path exceeding `min_len` bytes while keeping each
+/// directory component well below NTFS's 255-character segment limit.
+pub fn build_long_rel_path(min_len: u64) -> str {
+    let segs: Vec<str> = []
+    let total: u64 = 0
+    let idx: u64 = 0
+    while total + 24 < min_len {
+        let seg = "ntfs_long_segment_level_${idx}_padding_0123456789"
+        total += seg.len() + 1
+        segs.push(seg)
+        idx += 1
+    }
+    segs.push("payload_over_max_path.txt")
+    std.text.join(segs, "\\")
+}
+
+/// Detects line-ending convention across raw bytes (`None`, `Lf`, `Crlf`, or `Mixed`).
+pub fn detect_line_ending(bytes: [u8]) -> LineEnding {
+    let saw_lf = false
+    let saw_crlf = false
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == 13u8 {
+            if i + 1 < bytes.len() && bytes[i + 1] == 10u8 {
+                saw_crlf = true
+                i += 2
+                continue
+            }
+        }
+        if b == 10u8 {
+            saw_lf = true
+        }
+        i += 1
+    }
+    if saw_lf && saw_crlf { return .Mixed }
+    if saw_crlf { return .Crlf }
+    if saw_lf { return .Lf }
+    .None
+}
+
+/// Returns true if `bytes` begins with a UTF-8 BOM (`EF BB BF`).
+pub fn has_utf8_bom(bytes: [u8]) -> bool {
+    bytes.len() >= 3 && bytes[0] == 239u8 && bytes[1] == 187u8 && bytes[2] == 191u8
+}
+
+/// Strictly validates UTF-8, strips any leading UTF-8 BOM, and normalizes `CRLF`/`CR` to `LF`.
+pub fn normalize_lf_no_bom(bytes: [u8]) -> Vec<u8> fails { Error } {
+    let start: u64 = if has_utf8_bom(bytes) { 3u64 } else { 0u64 }
+    let text = std.text.from_utf8_slice(bytes[start..bytes.len()]) catch {
+        std.Malformed { .. } => fail Error.InvalidUtf8,
+    }
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 13u8 {
+            if i + 1 < text.len() && text.byte(i + 1) == 10u8 {
+                i += 1
+            }
+            out.push_byte(10u8)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Asserts that `bytes` is valid UTF-8 with no BOM and no `CRLF` line endings.
+pub fn assert_lf_no_bom(bytes: [u8]) fails { Error } {
+    if has_utf8_bom(bytes) {
+        fail Error.HasUtf8Bom
+    }
+    let _txt = std.text.from_utf8_slice(bytes) catch {
+        std.Malformed { .. } => fail Error.InvalidUtf8,
+    }
+    let le = detect_line_ending(bytes)
+    if le == .Crlf || le == .Mixed {
+        fail Error.HasCrlf
+    }
+}
+
+/// Detects case-insensitive NTFS path collisions inside a list of repository/archive paths.
+pub fn detect_case_collisions(paths: [str]) -> Vec<CaseCollision> {
+    let seen = Map.new<str, str>()
+    let collisions: Vec<CaseCollision> = []
+    for i in 0..paths.len() {
+        let norm = paths[i].replace("\\", "/")
+        let key = std.text.ascii_lower_str(norm)
+        let prev = seen.lookup(key)
+        if prev is .Some(first_path) {
+            if first_path != norm {
+                collisions.push(CaseCollision { first: first_path, second: norm })
+            }
+        } else {
+            seen.insert(key, norm)
+        }
+    }
+    collisions
+}
+
+/// Reusable Unicode path regression matrix (Latin accents, Cyrillic/Greek, CJK, UTF-16 surrogates,
+/// and spaces/brackets).
+pub fn unicode_path_cases() -> Vec<UnicodePathCase> {
+    [
+        UnicodePathCase {
+            label: "latin-diacritics",
+            dir_name: "café-ação",
+            file_name: "nação-über.txt",
+            content: "olá mundo\n",
+        },
+        UnicodePathCase {
+            label: "cyrillic-greek",
+            dir_name: "привет-dir",
+            file_name: "κόσμος.txt",
+            content: "привет κόσμος\n",
+        },
+        UnicodePathCase {
+            label: "cjk-han-kana-hangul",
+            dir_name: "日本語-中文",
+            file_name: "한국어-テスト.txt",
+            content: "血-テスト-테스트\n",
+        },
+        UnicodePathCase {
+            label: "utf16-surrogate-emoji",
+            dir_name: "rocket-🚀-dir",
+            file_name: "blood-🩸-test.txt",
+            content: "surrogate pair 🚀🩸\n",
+        },
+        UnicodePathCase {
+            label: "spaces-and-brackets",
+            dir_name: "My Folder (v0.0.28)",
+            file_name: "spec [win64].txt",
+            content: "spaces & brackets\n",
+        },
+    ]
+}
+
+/// Reusable line-ending and BOM regression matrix.
+pub fn line_ending_cases() -> Vec<LineEndingCase> {
+    let bom_crlf = std.bytes.Bytes.new()
+    bom_crlf.push_byte(239u8)
+    bom_crlf.push_byte(187u8)
+    bom_crlf.push_byte(191u8)
+    bom_crlf.push_str("alpha\r\nbeta\r\n")
+
+    [
+        LineEndingCase {
+            label: "pure-lf",
+            raw_bytes: std.bytes.of_str("line1\nline2\n"),
+            expected_ending: .Lf,
+            expected_has_bom: false,
+            expected_lf_text: "line1\nline2\n",
+        },
+        LineEndingCase {
+            label: "pure-crlf",
+            raw_bytes: std.bytes.of_str("line1\r\nline2\r\n"),
+            expected_ending: .Crlf,
+            expected_has_bom: false,
+            expected_lf_text: "line1\nline2\n",
+        },
+        LineEndingCase {
+            label: "mixed-crlf-and-lf",
+            raw_bytes: std.bytes.of_str("a\r\nb\nc\r\n"),
+            expected_ending: .Mixed,
+            expected_has_bom: false,
+            expected_lf_text: "a\nb\nc\n",
+        },
+        LineEndingCase {
+            label: "utf8-bom-plus-crlf",
+            raw_bytes: std.bytes.Bytes.into_vec(move bom_crlf),
+            expected_ending: .Crlf,
+            expected_has_bom: true,
+            expected_lf_text: "alpha\nbeta\n",
+        },
+        LineEndingCase {
+            label: "single-line-no-newline",
+            raw_bytes: std.bytes.of_str("single-line-café"),
+            expected_ending: .None,
+            expected_has_bom: false,
+            expected_lf_text: "single-line-café",
+        },
+    ]
+}
+
+/// Reusable corpus of invalid Windows device names and illegal NTFS filename patterns.
+pub fn reserved_device_name_cases() -> Vec<str> {
+    [
+        "CON",
+        "con",
+        "CON.txt",
+        "CON .txt",
+        "PRN",
+        "prn.blood",
+        "AUX",
+        "aux.log",
+        "NUL",
+        "nul.tar.gz",
+        "COM1",
+        "com9.cfg",
+        "LPT1",
+        "lpt9.dat",
+        "trailing.",
+        "trailing ",
+        "bad:colon",
+        "bad*star",
+        "bad?quest",
+        "bad<lt>",
+        "bad|pipe",
+    ]
+}
+
+/// Reusable corpus of valid Windows filenames that resemble reserved names (zero false positives).
+pub fn safe_lookalike_name_cases() -> Vec<str> {
+    [
+        "console.blood",
+        "null.json",
+        "com0.txt",
+        "com10.log",
+        "lpt0.dat",
+        "lpt10.txt",
+        "auxiliary.md",
+        "prn_helper.blood",
+        "my.con.txt",
+    ]
+}
+
+// ============================================================================
+// OS-Native NTFS Service + .Live / .Memory / .Unsupported Layers
+// ============================================================================
+
+pub extern service NativeNtfs {
+    fn is_windows() -> i32 = "bwn_is_windows"
+    fn host_platform() -> i32 = "bwn_host_platform"
+    fn check_long_paths_enabled() -> i32 = "bwn_check_long_paths_enabled"
+    fn set_file_filetime(path: [u8], filetime_ticks: u64) -> i32 = "bwn_set_file_filetime"
+    fn create_junction(link: [u8], target: [u8]) -> i32 = "bwn_create_junction"
+    fn read_junction_target(link: [u8], mut out: [u8], mut out_len: u64) -> i32 = "bwn_read_junction_target"
+    fn open_lock(path: [u8], share_mode: u32, mut handle_out: u64, mut win32_err: u32) -> i32 = "bwn_open_lock"
+    fn close_lock(handle: u64) -> i32 = "bwn_close_lock"
+    fn try_delete(path: [u8], mut win32_err: u32) -> i32 = "bwn_try_delete"
+    fn try_rename(from_path: [u8], to_path: [u8], replace_existing: i32, mut win32_err: u32) -> i32 = "bwn_try_rename"
+    fn mkdir_long(path: [u8], mut win32_err: u32) -> i32 = "bwn_mkdir_long"
+    fn write_file_long(path: [u8], data: [u8], mut win32_err: u32) -> i32 = "bwn_write_file_long"
+    fn read_file_long(path: [u8], mut out: [u8], mut out_len: u64, mut win32_err: u32) -> i32 = "bwn_read_file_long"
+    fn remove_file_long(path: [u8], mut win32_err: u32) -> i32 = "bwn_remove_file_long"
+    fn remove_dir_long(path: [u8], mut win32_err: u32) -> i32 = "bwn_remove_dir_long"
+}
+
+/// Safe Windows NTFS primitives service (sharing locks, `\\?\` long paths, junctions, 100-ns filetime,
+/// `LongPathsEnabled`). Swap `.Live`, `.Memory`, or `.Unsupported`.
+pub service Ntfs {
+    fn is_windows() -> bool
+    fn host_platform_id() -> i32
+    fn long_paths_state() -> LongPathsState
+    fn set_file_filetime(path: str, filetime_ticks: u64) fails { Error }
+    fn create_junction(link_path: str, target_path: str) fails { Error }
+    fn read_junction_target(link_path: str) -> str fails { Error }
+    fn open_lock(path: str, mode: ShareMode) -> FileLock fails { Error }
+    fn close_lock(move lock: FileLock)
+    fn try_delete(path: str) -> DeleteOutcome
+    fn try_rename(from_path: str, to_path: str, replace_existing: bool) -> RenameOutcome
+    fn make_dir_long(path: str) fails { Error }
+    fn write_file_long(path: str, data: [u8]) fails { Error }
+    fn read_file_long(path: str, max_bytes: u64) -> Vec<u8> fails { Error }
+    fn remove_file_long(path: str) fails { Error }
+    fn remove_dir_long(path: str) fails { Error }
+}
+
+priv fn share_mode_bits(mode: ShareMode) -> u32 {
+    match mode {
+        .Exclusive => 0u32,
+        .ShareRead => 1u32,
+        .ShareReadWrite => 3u32,
+        .ShareAll => 7u32,
+    }
+}
+
+priv fn map_code(rc: i32, win32: u32) -> Error {
+    if rc == -100 { return .UnsupportedPlatform }
+    if rc == -1 { return .InvalidArgument }
+    if rc == -2 { return .InvalidUtf8 }
+    if rc == -3 { return .BufferTooSmall }
+    if rc == -6 { return .NotJunction }
+    if rc == -5 { return .ReparseFailed { code: rc } }
+    .FileIo { code: rc, win32: win32 }
+}
+
+priv fn map_delete_outcome(rc: i32, win32: u32) -> DeleteOutcome {
+    if rc == 0 { return .Deleted }
+    if rc == -100 { return .Unsupported }
+    if win32 == WIN32_ERROR_FILE_NOT_FOUND || win32 == WIN32_ERROR_PATH_NOT_FOUND { return .NotFound }
+    if win32 == WIN32_ERROR_SHARING_VIOLATION { return .SharingViolation }
+    if win32 == WIN32_ERROR_ACCESS_DENIED { return .AccessDenied }
+    .OsError { code: win32 }
+}
+
+priv fn map_rename_outcome(rc: i32, win32: u32) -> RenameOutcome {
+    if rc == 0 { return .Renamed }
+    if rc == -100 { return .Unsupported }
+    if win32 == WIN32_ERROR_FILE_NOT_FOUND || win32 == WIN32_ERROR_PATH_NOT_FOUND { return .NotFound }
+    if win32 == WIN32_ERROR_ALREADY_EXISTS { return .AlreadyExists }
+    if win32 == WIN32_ERROR_SHARING_VIOLATION { return .SharingViolation }
+    if win32 == WIN32_ERROR_ACCESS_DENIED { return .AccessDenied }
+    .OsError { code: win32 }
+}
+
+/// Production Windows NTFS layer (with POSIX atomic symlink fallback for `create_junction`/`read_junction_target`).
+pub layer Live: Ntfs needs { NativeNtfs } {
+    fn is_windows() -> bool {
+        NativeNtfs.is_windows() == 1
+    }
+
+    fn host_platform_id() -> i32 {
+        NativeNtfs.host_platform()
+    }
+
+    fn long_paths_state() -> LongPathsState {
+        let v = NativeNtfs.check_long_paths_enabled()
+        if v == 1 { .Enabled } else if v == 0 { .Disabled } else { .Unknown }
+    }
+
+    fn set_file_filetime(path: str, filetime_ticks: u64) fails { Error } {
+        let rc = NativeNtfs.set_file_filetime(path, filetime_ticks)
+        if rc != 0 {
+            fail map_code(rc, 0u32)
+        }
+    }
+
+    fn create_junction(link_path: str, target_path: str) fails { Error } {
+        let rc = NativeNtfs.create_junction(link_path, target_path)
+        if rc != 0 {
+            fail map_code(rc, 0u32)
+        }
+    }
+
+    fn read_junction_target(link_path: str) -> str fails { Error } {
+        let cap: u64 = 8192
+        let buf = Vec.filled<u8>(cap, 0u8)
+        let out_len: u64 = 0
+        let rc = NativeNtfs.read_junction_target(link_path, mut buf.items.slice_mut(0, cap), mut out_len)
+        if rc != 0 {
+            fail map_code(rc, 0u32)
+        }
+        std.text.from_utf8_slice(buf.view_of()[0..out_len]) catch {
+            std.Malformed { .. } => fail Error.InvalidUtf8,
+        }
+    }
+
+    fn open_lock(path: str, mode: ShareMode) -> FileLock fails { Error } {
+        let raw_handle: u64 = 0
+        let win32: u32 = 0
+        let rc = NativeNtfs.open_lock(path, share_mode_bits(mode), mut raw_handle, mut win32)
+        if rc != 0 {
+            fail map_code(rc, win32)
+        }
+        FileLock { id: raw_handle }
+    }
+
+    fn close_lock(move lock: FileLock) {
+        let FileLock { id } = move lock
+        let _ = NativeNtfs.close_lock(id)
+    }
+
+    fn try_delete(path: str) -> DeleteOutcome {
+        let win32: u32 = 0
+        let rc = NativeNtfs.try_delete(path, mut win32)
+        map_delete_outcome(rc, win32)
+    }
+
+    fn try_rename(from_path: str, to_path: str, replace_existing: bool) -> RenameOutcome {
+        let win32: u32 = 0
+        let flag: i32 = if replace_existing { 1 } else { 0 }
+        let rc = NativeNtfs.try_rename(from_path, to_path, flag, mut win32)
+        map_rename_outcome(rc, win32)
+    }
+
+    fn make_dir_long(path: str) fails { Error } {
+        let win32: u32 = 0
+        let rc = NativeNtfs.mkdir_long(path, mut win32)
+        if rc != 0 {
+            fail map_code(rc, win32)
+        }
+    }
+
+    fn write_file_long(path: str, data: [u8]) fails { Error } {
+        let win32: u32 = 0
+        let rc = NativeNtfs.write_file_long(path, data, mut win32)
+        if rc != 0 {
+            fail map_code(rc, win32)
+        }
+    }
+
+    fn read_file_long(path: str, max_bytes: u64) -> Vec<u8> fails { Error } {
+        let cap = if max_bytes == 0 { 1048576u64 } else { max_bytes }
+        let buf = Vec.filled<u8>(cap, 0u8)
+        let out_len: u64 = 0
+        let win32: u32 = 0
+        let rc = NativeNtfs.read_file_long(path, mut buf.items.slice_mut(0, cap), mut out_len, mut win32)
+        if rc != 0 {
+            fail map_code(rc, win32)
+        }
+        buf.slice(0, out_len)
+    }
+
+    fn remove_file_long(path: str) fails { Error } {
+        let win32: u32 = 0
+        let rc = NativeNtfs.remove_file_long(path, mut win32)
+        if rc != 0 {
+            fail map_code(rc, win32)
+        }
+    }
+
+    fn remove_dir_long(path: str) fails { Error } {
+        let win32: u32 = 0
+        let rc = NativeNtfs.remove_dir_long(path, mut win32)
+        if rc != 0 {
+            fail map_code(rc, win32)
+        }
+    }
+}
+
+/// Stateless stub simulating an unsupported non-Windows platform.
+pub layer Unsupported: Ntfs {
+    fn is_windows() -> bool { false }
+    fn host_platform_id() -> i32 { 0 }
+    fn long_paths_state() -> LongPathsState { .Unknown }
+    fn set_file_filetime(_path: str, _filetime_ticks: u64) fails { Error } { fail .UnsupportedPlatform }
+    fn create_junction(_link_path: str, _target_path: str) fails { Error } { fail .UnsupportedPlatform }
+    fn read_junction_target(_link_path: str) -> str fails { Error } { fail .UnsupportedPlatform }
+    fn open_lock(_path: str, _mode: ShareMode) -> FileLock fails { Error } { fail .UnsupportedPlatform }
+    fn close_lock(move lock: FileLock) {
+        let FileLock { id: _ } = move lock
+    }
+    fn try_delete(_path: str) -> DeleteOutcome { .Unsupported }
+    fn try_rename(_from_path: str, _to_path: str, _replace_existing: bool) -> RenameOutcome { .Unsupported }
+    fn make_dir_long(_path: str) fails { Error } { fail .UnsupportedPlatform }
+    fn write_file_long(_path: str, _data: [u8]) fails { Error } { fail .UnsupportedPlatform }
+    fn read_file_long(_path: str, _max_bytes: u64) -> Vec<u8> fails { Error } { fail .UnsupportedPlatform }
+    fn remove_file_long(_path: str) fails { Error } { fail .UnsupportedPlatform }
+    fn remove_dir_long(_path: str) fails { Error } { fail .UnsupportedPlatform }
+}
+
+priv struct MemLockEntry {
+    path_key: str
+    mode: ShareMode
+    active: bool
+}
+
+priv struct MemoryState {
+    long_paths: LongPathsState
+    platform_id: i32
+    junctions: Map<str, str>
+    files: Map<str, Vec<u8>>
+    filetimes: Map<str, u64>
+    locks: Vec<MemLockEntry>
+    active_lock_count: u64
+}
+
+priv fn memory_state_new() -> MemoryState {
+    MemoryState {
+        long_paths: .Enabled,
+        platform_id: 1,
+        junctions: Map.new<str, str>(),
+        files: Map.new<str, Vec<u8>>(),
+        filetimes: Map.new<str, u64>(),
+        locks: [],
+        active_lock_count: 0,
+    }
+}
+
+priv fn ntfs_key(path: str) -> str {
+    std.text.ascii_lower_str(path.replace("/", "\\"))
+}
+
+priv fn is_delete_blocked(s: MemoryState, key: str) -> bool {
+    for i in 0..s.locks.len() {
+        if s.locks[i].active && s.locks[i].path_key == key {
+            if s.locks[i].mode != .ShareAll {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Control service for `Memory`. Drive it via `Memory.*` helpers in tests.
+pub service MemoryControl {
+    fn set_long_paths(state: LongPathsState)
+    fn set_platform_id(id: i32)
+    fn seed_file(path: str, data: [u8])
+    fn active_lock_count() -> u64
+}
+
+/// Deterministic in-memory NTFS simulator (models case-insensitive keys, `ERROR_SHARING_VIOLATION`
+/// locks, junctions, and long paths with zero OS I/O).
+pub layer Memory: Ntfs, MemoryControl {
+    let state: std.sync.Shared<std.sync.Mutex<MemoryState>> =
+        std.sync.Shared.new_mutex<MemoryState>(memory_state_new())
+
+    fn is_windows() -> bool {
+        std.sync.Shared.with_mutex(state) { mut s => s.platform_id == 1 }
+    }
+
+    fn host_platform_id() -> i32 {
+        std.sync.Shared.with_mutex(state) { mut s => s.platform_id }
+    }
+
+    fn long_paths_state() -> LongPathsState {
+        std.sync.Shared.with_mutex(state) { mut s => s.long_paths }
+    }
+
+    fn set_file_filetime(path: str, filetime_ticks: u64) fails { Error } {
+        let key = ntfs_key(path)
+        std.sync.Shared.with_mutex(state) { mut s =>
+            s.filetimes.insert(key, filetime_ticks)
+        }
+    }
+
+    fn create_junction(link_path: str, target_path: str) fails { Error } {
+        let key = ntfs_key(link_path)
+        std.sync.Shared.with_mutex(state) { mut s =>
+            s.junctions.insert(key, target_path.clone())
+        }
+    }
+
+    fn read_junction_target(link_path: str) -> str fails { Error } {
+        let key = ntfs_key(link_path)
+        let res: Result<str, Error> = std.sync.Shared.with_mutex(state) { mut s =>
+            if s.junctions.lookup(key) is .Some(v) { .Ok(v) } else { .Err(Error.NotJunction) }
+        }
+        res?
+    }
+
+    fn open_lock(path: str, mode: ShareMode) -> FileLock fails { Error } {
+        let key = ntfs_key(path)
+        let res: Result<u64, Error> = std.sync.Shared.with_mutex(state) { mut s =>
+            if !s.files.contains(key) {
+                return .Err(Error.FileIo { code: -4, win32: WIN32_ERROR_FILE_NOT_FOUND })
+            }
+            let id = s.locks.len() + 1
+            s.locks.push(MemLockEntry { path_key: key, mode: mode, active: true })
+            s.active_lock_count += 1
+            .Ok(id)
+        }
+        let id = res?
+        FileLock { id: id }
+    }
+
+    fn close_lock(move lock: FileLock) {
+        let FileLock { id } = move lock
+        std.sync.Shared.with_mutex(state) { mut s =>
+            if id > 0 && id <= s.locks.len() {
+                let idx = id - 1
+                if s.locks[idx].active {
+                    s.locks[idx].active = false
+                    if s.active_lock_count > 0 {
+                        s.active_lock_count -= 1
+                    }
+                }
+            }
+        }
+    }
+
+    fn try_delete(path: str) -> DeleteOutcome {
+        let key = ntfs_key(path)
+        std.sync.Shared.with_mutex(state) { mut s =>
+            if is_delete_blocked(s, key) {
+                return .SharingViolation
+            }
+            if s.files.remove(key).is_some() {
+                return .Deleted
+            }
+            .NotFound
+        }
+    }
+
+    fn try_rename(from_path: str, to_path: str, replace_existing: bool) -> RenameOutcome {
+        let fk = ntfs_key(from_path)
+        let tk = ntfs_key(to_path)
+        std.sync.Shared.with_mutex(state) { mut s =>
+            if is_delete_blocked(s, fk) || is_delete_blocked(s, tk) {
+                return .SharingViolation
+            }
+            if !replace_existing && fk != tk && s.files.contains(tk) {
+                return .AlreadyExists
+            }
+            if s.files.remove(fk) is .Some(bytes) {
+                s.files.insert(tk, bytes)
+                return .Renamed
+            }
+            .NotFound
+        }
+    }
+
+    fn make_dir_long(_path: str) fails { Error } {}
+
+    fn write_file_long(path: str, data: [u8]) fails { Error } {
+        let key = ntfs_key(path)
+        let owned = data.to_vec()
+        let res: Result<(), Error> = std.sync.Shared.with_mutex(state) { mut s =>
+            if is_delete_blocked(s, key) {
+                return .Err(Error.FileIo { code: -4, win32: WIN32_ERROR_SHARING_VIOLATION })
+            }
+            s.files.insert(key, owned)
+            .Ok(())
+        }
+        res?
+    }
+
+    fn read_file_long(path: str, max_bytes: u64) -> Vec<u8> fails { Error } {
+        let key = ntfs_key(path)
+        let res: Result<Vec<u8>, Error> = std.sync.Shared.with_mutex(state) { mut s =>
+            let data = if s.files.lookup(key) is .Some(d) {
+                d
+            } else {
+                return .Err(Error.FileIo { code: -4, win32: WIN32_ERROR_FILE_NOT_FOUND })
+            }
+            if max_bytes > 0 && data.len() > max_bytes {
+                return .Err(Error.BufferTooSmall)
+            }
+            .Ok(data)
+        }
+        res?
+    }
+
+    fn remove_file_long(path: str) fails { Error } {
+        let key = ntfs_key(path)
+        let res: Result<(), Error> = std.sync.Shared.with_mutex(state) { mut s =>
+            if is_delete_blocked(s, key) {
+                return .Err(Error.FileIo { code: -4, win32: WIN32_ERROR_SHARING_VIOLATION })
+            }
+            let removed = s.files.remove(key)
+            if removed.is_none() {
+                return .Err(Error.FileIo { code: -4, win32: WIN32_ERROR_FILE_NOT_FOUND })
+            }
+            .Ok(())
+        }
+        res?
+    }
+
+    fn remove_dir_long(_path: str) fails { Error } {}
+
+    fn set_long_paths(lp: LongPathsState) {
+        std.sync.Shared.with_mutex(state) { mut s => s.long_paths = lp }
+    }
+
+    fn set_platform_id(id: i32) {
+        std.sync.Shared.with_mutex(state) { mut s => s.platform_id = id }
+    }
+
+    fn seed_file(path: str, data: [u8]) {
+        let key = ntfs_key(path)
+        let owned = data.to_vec()
+        std.sync.Shared.with_mutex(state) { mut s => s.files.insert(key, owned) }
+    }
+
+    fn active_lock_count() -> u64 {
+        std.sync.Shared.with_mutex(state) { mut s => s.active_lock_count }
+    }
+}
+
+pub fn Memory.set_long_paths(state: LongPathsState) needs { MemoryControl } {
+    MemoryControl.set_long_paths(state)
+}
+
+pub fn Memory.set_platform_id(id: i32) needs { MemoryControl } {
+    MemoryControl.set_platform_id(id)
+}
+
+pub fn Memory.seed_file(path: str, data: [u8]) needs { MemoryControl } {
+    MemoryControl.seed_file(path, data)
+}
+
+pub fn Memory.active_lock_count() -> u64 needs { MemoryControl } {
+    MemoryControl.active_lock_count()
+}
+
+// ============================================================================
+// Reusable Contract Runners (Add `bloodwin_ntfs` to `test_deps` to reuse)
+// ============================================================================
+
+/// Verifies NTFS open-file sharing lock semantics inside `root`:
+/// - Exclusive open blocks delete and rename with `SharingViolation`, keeping bytes intact
+/// - ShareRead allows concurrent reads while still blocking delete and rename
+/// - Closing the handle immediately unblocks rename and delete
+pub fn run_sharing_lock_contract(root: str) needs { std.sys.Fs, Ntfs } fails { Error } {
+    if !Ntfs.is_windows() {
+        return
+    }
+    let locked_path = std.path.join(root, "locked-target.txt")
+    let renamed_path = std.path.join(root, "locked-renamed.txt")
+    std.sys.write_text(locked_path, "keep-me-intact") catch {
+        std.sys.IoError { .. } => fail Error.ContractFailed { detail: "failed to seed lock test file" },
+    }
+
+    // 1. Fully exclusive lock blocks delete, rename, and concurrent std.sys.Fs.remove
+    let excl = Ntfs.open_lock(locked_path, .Exclusive)?
+    let del_excl = Ntfs.try_delete(locked_path)
+    let ren_excl = Ntfs.try_rename(locked_path, renamed_path, true)
+    let fs_rm = try std.sys.Fs.remove(locked_path)
+    Ntfs.close_lock(move excl)
+
+    if del_excl != .SharingViolation {
+        fail Error.ContractFailed { detail: "exclusive lock did not produce SharingViolation on delete" }
+    }
+    if ren_excl != .SharingViolation {
+        fail Error.ContractFailed { detail: "exclusive lock did not produce SharingViolation on rename" }
+    }
+    if fs_rm.is_ok() {
+        fail Error.ContractFailed { detail: "std.sys.Fs.remove unexpectedly deleted an exclusively locked file" }
+    }
+
+    // 2. ShareRead allows concurrent reads while still blocking delete/rename
+    let ro = Ntfs.open_lock(locked_path, .ShareRead)?
+    let read_while_locked = std.sys.Fs.read_text(locked_path) catch {
+        std.sys.IoError { .. } => {
+            Ntfs.close_lock(move ro)
+            fail Error.ContractFailed { detail: "ShareRead lock blocked concurrent read" }
+        },
+        std.Malformed { .. } => {
+            Ntfs.close_lock(move ro)
+            fail Error.InvalidUtf8
+        },
+    }
+    let del_ro = Ntfs.try_delete(locked_path)
+    Ntfs.close_lock(move ro)
+
+    if read_while_locked != "keep-me-intact" {
+        fail Error.ContractFailed { detail: "content changed under ShareRead lock" }
+    }
+    if del_ro != .SharingViolation {
+        fail Error.ContractFailed { detail: "ShareRead lock did not block delete" }
+    }
+
+    // 3. After closing handle, rename and delete succeed cleanly
+    if Ntfs.try_rename(locked_path, renamed_path, true) != .Renamed {
+        fail Error.ContractFailed { detail: "rename failed after lock release" }
+    }
+    if Ntfs.try_delete(renamed_path) != .Deleted {
+        fail Error.ContractFailed { detail: "delete failed after lock release" }
+    }
+}
+
+/// Verifies extended-length (>260 char) path creation, write, read, and teardown via `\\?\`.
+pub fn run_long_path_contract(root: str) needs { Ntfs } fails { Error } {
+    if !Ntfs.is_windows() {
+        return
+    }
+    let rel_long = build_long_rel_path(320)
+    let full_file = std.path.join(root, rel_long).replace("/", "\\")
+    if full_file.len() <= 260 {
+        fail Error.ContractFailed { detail: "generated long path did not exceed MAX_PATH (260)" }
+    }
+    let full_dir = std.path.parent_in(.Windows, full_file) catch {
+        NotFound => fail Error.ContractFailed { detail: "missing parent for long path" },
+    }
+    let verbatim = to_extended_win_path(full_file)?
+    if !verbatim.starts_with("\\\\?\\") {
+        fail Error.ContractFailed { detail: "verbatim path missing \\\\?\\ prefix" }
+    }
+
+    Ntfs.make_dir_long(full_dir)?
+    let payload = std.bytes.of_str("long-path-ntfs-ok-320+")
+    Ntfs.write_file_long(full_file, payload.view_of())?
+    let read_back = Ntfs.read_file_long(full_file, 4096)?
+    if read_back != payload {
+        Ntfs.remove_file_long(full_file)?
+        fail Error.ContractFailed { detail: "long-path read_back mismatch" }
+    }
+    Ntfs.remove_file_long(full_file)?
+
+    // Clean up nested directories bottom-up using \\?\
+    let cur = full_dir
+    let root_norm = root.replace("/", "\\")
+    while cur.len() > root_norm.len() {
+        Ntfs.remove_dir_long(cur)?
+        let parent = std.path.parent_in(.Windows, cur) catch { NotFound => break }
+        if parent == cur {
+            break
+        }
+        cur = parent
+    }
+}
+
+/// Verifies non-ASCII Unicode (BMP + UTF-16 surrogate pairs) directory/file round-trips and `OsPath`.
+pub fn run_unicode_path_contract(root: str) needs { std.sys.Fs } fails { Error } {
+    let cases = unicode_path_cases()
+    for i in 0..cases.len() {
+        let c = cases[i]
+        let dir = std.path.join(root, c.dir_name)
+        std.sys.Fs.make_dir_all(dir) catch {
+            std.sys.IoError { .. } => fail Error.ContractFailed { detail: "failed to create unicode dir" },
+        }
+        let fpath = std.path.join(dir, c.file_name)
+        let os_p = std.path.OsPath.from_str(fpath)
+        let wide = os_p.to_win32_wide() catch {
+            std.Malformed { .. } => fail Error.InvalidUtf8,
+        }
+        if wide.is_empty() {
+            fail Error.ContractFailed { detail: "OsPath.to_win32_wide returned empty" }
+        }
+        std.sys.write_text(fpath, c.content) catch {
+            std.sys.IoError { .. } => fail Error.ContractFailed { detail: "failed to write unicode file" },
+        }
+        let got = std.sys.Fs.read_text(fpath) catch {
+            std.sys.IoError { .. } => fail Error.ContractFailed { detail: "failed to read unicode file" },
+            std.Malformed { .. } => fail Error.InvalidUtf8,
+        }
+        if got != c.content {
+            fail Error.ContractFailed { detail: "unicode file content mismatch" }
+        }
+        let entries = std.sys.Fs.list(dir) catch {
+            std.sys.IoError { .. } => fail Error.ContractFailed { detail: "failed to list unicode dir" },
+        }
+        let matched = false
+        for j in 0..entries.len() {
+            if entries[j].name == c.file_name {
+                matched = true
+            }
+        }
+        if !matched {
+            fail Error.ContractFailed { detail: "unicode filename missing from Fs.list" }
+        }
+    }
+}
+
+/// Verifies exact binary preservation of `CRLF`, `LF`, `Mixed`, and `UTF-8 BOM` on disk
+/// plus canonical `LF` no-BOM normalization.
+pub fn run_crlf_preservation_contract(root: str) needs { std.sys.Fs } fails { Error } {
+    let cases = line_ending_cases()
+    for i in 0..cases.len() {
+        let c = cases[i]
+        let fpath = std.path.join(root, "le-${c.label}.txt")
+        std.sys.Fs.write(fpath, c.raw_bytes) catch {
+            std.sys.IoError { .. } => fail Error.ContractFailed { detail: "failed to write CRLF test file" },
+        }
+        let disk_bytes = std.sys.Fs.read(fpath) catch {
+            std.sys.IoError { .. } => fail Error.ContractFailed { detail: "failed to read CRLF test file" },
+        }
+        if disk_bytes != c.raw_bytes {
+            fail Error.ContractFailed { detail: "filesystem altered raw CRLF/LF/BOM bytes" }
+        }
+        if detect_line_ending(disk_bytes.view_of()) != c.expected_ending {
+            fail Error.ContractFailed { detail: "unexpected line-ending detection" }
+        }
+        if has_utf8_bom(disk_bytes.view_of()) != c.expected_has_bom {
+            fail Error.ContractFailed { detail: "unexpected BOM detection" }
+        }
+        let norm = normalize_lf_no_bom(disk_bytes.view_of())?
+        assert_lf_no_bom(norm.view_of())?
+        let norm_text = std.text.from_utf8(norm) catch {
+            std.Malformed { .. } => fail Error.InvalidUtf8,
+        }
+        if norm_text != c.expected_lf_text {
+            fail Error.ContractFailed { detail: "normalized LF text mismatch" }
+        }
+    }
+}
+
+/// Verifies Windows reserved device name guards and NTFS case-insensitive collision behavior.
+pub fn run_reserved_and_case_contract(root: str) needs { std.sys.Fs, Ntfs } fails { Error } {
+    let bad = reserved_device_name_cases()
+    for i in 0..bad.len() {
+        if (try validate_windows_segment(bad[i])).is_ok() {
+            fail Error.ContractFailed { detail: "reserved/illegal windows name was not rejected" }
+        }
+    }
+    let good = safe_lookalike_name_cases()
+    for i in 0..good.len() {
+        validate_windows_segment(good[i])?
+    }
+
+    if Ntfs.is_windows() {
+        let upper = std.path.join(root, "CaseCheck.txt")
+        let lower = std.path.join(root, "casecheck.txt")
+        std.sys.write_text(upper, "ntfs-case") catch {
+            std.sys.IoError { .. } => fail Error.ContractFailed { detail: "failed to write case test file" },
+        }
+        let via_lower = std.sys.Fs.read_text(lower) catch {
+            std.sys.IoError { .. } => fail Error.ContractFailed { detail: "case-insensitive lookup failed on NTFS" },
+            std.Malformed { .. } => fail Error.InvalidUtf8,
+        }
+        if via_lower != "ntfs-case" {
+            fail Error.ContractFailed { detail: "case-insensitive content mismatch" }
+        }
+    }
+}
+
+/// Runs the full reusable Windows/NTFS regression contract suite inside `root`.
+pub fn run_all_contracts(root: str) needs { std.sys.Fs, Ntfs } fails { Error } {
+    run_sharing_lock_contract(root)?
+    run_long_path_contract(root)?
+    run_unicode_path_contract(root)?
+    run_crlf_preservation_contract(root)?
+    run_reserved_and_case_contract(root)?
+}

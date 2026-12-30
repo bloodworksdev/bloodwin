@@ -1,0 +1,470 @@
+namespace bloodwin_bcrypt
+
+@derive(Copy, Eq)
+pub enum Error {
+    InvalidArgument
+    InvalidUtf8
+    BufferTooSmall
+    FileIo { code: i32 }
+    CryptoFailed { code: i32 }
+    UnsupportedPlatform
+    NotStubbed
+}
+
+pub const ALG_SHA256: i32 = 1
+pub const ALG_SHA512: i32 = 2
+
+/// Encodes raw bytes into lowercase ASCII hexadecimal.
+pub fn bytes_to_hex(bytes: [u8]) -> str {
+    std.enc.hex_str(bytes)
+}
+
+/// Decodes an even-length ASCII hex string into raw bytes.
+pub fn hex_to_bytes(hex: str) -> Vec<u8> fails { Error } {
+    if hex.len() % 2 != 0 {
+        fail Error.InvalidArgument
+    }
+    let out = Vec.filled<u8>(hex.len() / 2, 0u8)
+    let _ = std.enc.hex_decode(hex, mut out.items.slice_mut(0, out.len())) catch {
+        std.Malformed { .. } => fail Error.InvalidArgument,
+    }
+    out
+}
+
+/// Constant-time equality comparison for digests and HMAC tags.
+pub fn constant_time_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let diff: u8 = 0u8
+    for i in 0..a.len() {
+        diff = diff | (a[i] ^ b[i])
+    }
+    diff == 0u8
+}
+
+pub extern service NativeBcrypt {
+    fn is_supported() -> i32 = "bwb_is_supported"
+    fn hash_bytes(alg_id: i32, data: [u8], mut out: [u8], mut out_len: u64) -> i32 = "bwb_hash_bytes"
+    fn hmac_bytes(alg_id: i32, key: [u8], data: [u8], mut out: [u8], mut out_len: u64) -> i32 = "bwb_hmac_bytes"
+    fn hash_file(alg_id: i32, path: [u8], mut out: [u8], mut out_len: u64) -> i32 = "bwb_hash_file"
+    fn random_bytes(mut out: [u8]) -> i32 = "bwb_random_bytes"
+}
+
+/// OS-native Windows CNG (BCrypt) cryptographic hashing, HMAC, and CSPRNG service.
+/// Swap `.Live` (Windows CNG), `.Memory` (deterministic test double), or `.Unsupported`.
+pub service Crypto {
+    fn is_supported() -> bool
+    fn sha256_bytes(data: [u8]) -> Vec<u8> fails { Error }
+    fn sha256_hex(data: [u8]) -> str fails { Error }
+    fn sha512_bytes(data: [u8]) -> Vec<u8> fails { Error }
+    fn sha512_hex(data: [u8]) -> str fails { Error }
+    fn hmac_sha256_bytes(key: [u8], data: [u8]) -> Vec<u8> fails { Error }
+    fn hmac_sha256_hex(key: [u8], data: [u8]) -> str fails { Error }
+    fn hmac_sha512_bytes(key: [u8], data: [u8]) -> Vec<u8> fails { Error }
+    fn hmac_sha512_hex(key: [u8], data: [u8]) -> str fails { Error }
+    fn sha256_file(path: str) -> str fails { Error }
+    fn sha512_file(path: str) -> str fails { Error }
+    fn random_bytes(len: u64) -> Vec<u8> fails { Error }
+}
+
+priv fn map_code(rc: i32) -> Error {
+    if rc == -100 { return .UnsupportedPlatform }
+    if rc == -1 { return .InvalidArgument }
+    if rc == -2 { return .InvalidUtf8 }
+    if rc == -3 { return .BufferTooSmall }
+    if rc == -4 { return .FileIo { code: rc } }
+    .CryptoFailed { code: rc }
+}
+
+priv fn live_hash_bytes(alg_id: i32, digest_len: u64, data: [u8]) -> Vec<u8> needs { NativeBcrypt } fails { Error } {
+    let out = Vec.filled<u8>(digest_len, 0u8)
+    let written: u64 = 0
+    let rc = NativeBcrypt.hash_bytes(alg_id, data, mut out.items.slice_mut(0, digest_len), mut written)
+    if rc != 0 {
+        fail map_code(rc)
+    }
+    if written != digest_len {
+        fail Error.CryptoFailed { code: -5 }
+    }
+    out
+}
+
+priv fn live_hmac_bytes(alg_id: i32, digest_len: u64, key: [u8], data: [u8]) -> Vec<u8> needs { NativeBcrypt } fails { Error } {
+    let out = Vec.filled<u8>(digest_len, 0u8)
+    let written: u64 = 0
+    let rc = NativeBcrypt.hmac_bytes(alg_id, key, data, mut out.items.slice_mut(0, digest_len), mut written)
+    if rc != 0 {
+        fail map_code(rc)
+    }
+    if written != digest_len {
+        fail Error.CryptoFailed { code: -5 }
+    }
+    out
+}
+
+priv fn live_hash_file(alg_id: i32, digest_len: u64, path: str) -> str needs { NativeBcrypt } fails { Error } {
+    let out = Vec.filled<u8>(digest_len, 0u8)
+    let written: u64 = 0
+    let rc = NativeBcrypt.hash_file(alg_id, path, mut out.items.slice_mut(0, digest_len), mut written)
+    if rc != 0 {
+        fail map_code(rc)
+    }
+    if written != digest_len {
+        fail Error.CryptoFailed { code: -5 }
+    }
+    bytes_to_hex(out)
+}
+
+/// Production Windows CNG (`BCrypt`) layer.
+pub layer Live: Crypto needs { NativeBcrypt } {
+    fn is_supported() -> bool {
+        NativeBcrypt.is_supported() == 1
+    }
+
+    fn sha256_bytes(data: [u8]) -> Vec<u8> fails { Error } {
+        live_hash_bytes(ALG_SHA256, 32, data)?
+    }
+
+    fn sha256_hex(data: [u8]) -> str fails { Error } {
+        let raw = live_hash_bytes(ALG_SHA256, 32, data)?
+        bytes_to_hex(raw)
+    }
+
+    fn sha512_bytes(data: [u8]) -> Vec<u8> fails { Error } {
+        live_hash_bytes(ALG_SHA512, 64, data)?
+    }
+
+    fn sha512_hex(data: [u8]) -> str fails { Error } {
+        let raw = live_hash_bytes(ALG_SHA512, 64, data)?
+        bytes_to_hex(raw)
+    }
+
+    fn hmac_sha256_bytes(key: [u8], data: [u8]) -> Vec<u8> fails { Error } {
+        live_hmac_bytes(ALG_SHA256, 32, key, data)?
+    }
+
+    fn hmac_sha256_hex(key: [u8], data: [u8]) -> str fails { Error } {
+        let raw = live_hmac_bytes(ALG_SHA256, 32, key, data)?
+        bytes_to_hex(raw)
+    }
+
+    fn hmac_sha512_bytes(key: [u8], data: [u8]) -> Vec<u8> fails { Error } {
+        live_hmac_bytes(ALG_SHA512, 64, key, data)?
+    }
+
+    fn hmac_sha512_hex(key: [u8], data: [u8]) -> str fails { Error } {
+        let raw = live_hmac_bytes(ALG_SHA512, 64, key, data)?
+        bytes_to_hex(raw)
+    }
+
+    fn sha256_file(path: str) -> str fails { Error } {
+        live_hash_file(ALG_SHA256, 32, path)?
+    }
+
+    fn sha512_file(path: str) -> str fails { Error } {
+        live_hash_file(ALG_SHA512, 64, path)?
+    }
+
+    fn random_bytes(len: u64) -> Vec<u8> fails { Error } {
+        if len == 0 {
+            return []
+        }
+        let out = Vec.filled<u8>(len, 0u8)
+        let rc = NativeBcrypt.random_bytes(mut out.items.slice_mut(0, len))
+        if rc != 0 {
+            fail map_code(rc)
+        }
+        out
+    }
+}
+
+/// Stateless stub layer simulating a non-Windows / unsupported host.
+pub layer Unsupported: Crypto {
+    fn is_supported() -> bool { false }
+    fn sha256_bytes(_data: [u8]) -> Vec<u8> fails { Error } { fail .UnsupportedPlatform }
+    fn sha256_hex(_data: [u8]) -> str fails { Error } { fail .UnsupportedPlatform }
+    fn sha512_bytes(_data: [u8]) -> Vec<u8> fails { Error } { fail .UnsupportedPlatform }
+    fn sha512_hex(_data: [u8]) -> str fails { Error } { fail .UnsupportedPlatform }
+    fn hmac_sha256_bytes(_key: [u8], _data: [u8]) -> Vec<u8> fails { Error } { fail .UnsupportedPlatform }
+    fn hmac_sha256_hex(_key: [u8], _data: [u8]) -> str fails { Error } { fail .UnsupportedPlatform }
+    fn hmac_sha512_bytes(_key: [u8], _data: [u8]) -> Vec<u8> fails { Error } { fail .UnsupportedPlatform }
+    fn hmac_sha512_hex(_key: [u8], _data: [u8]) -> str fails { Error } { fail .UnsupportedPlatform }
+    fn sha256_file(_path: str) -> str fails { Error } { fail .UnsupportedPlatform }
+    fn sha512_file(_path: str) -> str fails { Error } { fail .UnsupportedPlatform }
+    fn random_bytes(_len: u64) -> Vec<u8> fails { Error } { fail .UnsupportedPlatform }
+}
+
+priv struct MemoryState {
+    sha256_data: Map<str, str>
+    sha512_data: Map<str, str>
+    hmac256_data: Map<str, str>
+    hmac512_data: Map<str, str>
+    sha256_files: Map<str, str>
+    sha512_files: Map<str, str>
+    random_stream: Vec<u8>
+    random_cursor: u64
+    next_error: Option<Error>
+    calls: u64
+}
+
+priv fn memory_state_new() -> MemoryState {
+    MemoryState {
+        sha256_data: Map.new<str, str>(),
+        sha512_data: Map.new<str, str>(),
+        hmac256_data: Map.new<str, str>(),
+        hmac512_data: Map.new<str, str>(),
+        sha256_files: Map.new<str, str>(),
+        sha512_files: Map.new<str, str>(),
+        random_stream: [],
+        random_cursor: 0,
+        next_error: .None,
+        calls: 0,
+    }
+}
+
+priv fn memory_key_pair(key: [u8], data: [u8]) -> str {
+    "${bytes_to_hex(key)}:${bytes_to_hex(data)}"
+}
+
+/// Control service for `Memory`. Drive it via `Memory.*` helpers in tests.
+pub service MemoryControl {
+    fn set_sha256(data: [u8], hex_digest: str)
+    fn set_sha512(data: [u8], hex_digest: str)
+    fn set_hmac_sha256(key: [u8], data: [u8], hex_digest: str)
+    fn set_hmac_sha512(key: [u8], data: [u8], hex_digest: str)
+    fn set_file_sha256(path: str, hex_digest: str)
+    fn set_file_sha512(path: str, hex_digest: str)
+    fn set_random_bytes(bytes: [u8])
+    fn fail_next(err: Error)
+    fn call_count() -> u64
+}
+
+priv fn check_next_err(mut s: MemoryState) -> Option<Error> {
+    s.calls += 1
+    if s.next_error is .Some(e) {
+        s.next_error = .None
+        return .Some(e)
+    }
+    .None
+}
+
+/// Deterministic in-memory test double for `Crypto` (zero OS calls, works on all OSes).
+/// Each `provide { Memory }` starts with fresh empty state.
+pub layer Memory: Crypto, MemoryControl {
+    let state: std.sync.Shared<std.sync.Mutex<MemoryState>> =
+        std.sync.Shared.new_mutex<MemoryState>(memory_state_new())
+
+    fn is_supported() -> bool {
+        true
+    }
+
+    fn sha256_hex(data: [u8]) -> str fails { Error } {
+        let k = bytes_to_hex(data)
+        let res: Result<str, Error> = std.sync.Shared.with_mutex(state) { mut s =>
+            if check_next_err(mut s) is .Some(e) { return .Err(e) }
+            if s.sha256_data.lookup(k) is .Some(v) { .Ok(v) } else { .Err(Error.NotStubbed) }
+        }
+        res?
+    }
+
+    fn sha256_bytes(data: [u8]) -> Vec<u8> fails { Error } {
+        let k = bytes_to_hex(data)
+        let res: Result<str, Error> = std.sync.Shared.with_mutex(state) { mut s =>
+            if check_next_err(mut s) is .Some(e) { return .Err(e) }
+            if s.sha256_data.lookup(k) is .Some(v) { .Ok(v) } else { .Err(Error.NotStubbed) }
+        }
+        let h = res?
+        hex_to_bytes(h)?
+    }
+
+    fn sha512_hex(data: [u8]) -> str fails { Error } {
+        let k = bytes_to_hex(data)
+        let res: Result<str, Error> = std.sync.Shared.with_mutex(state) { mut s =>
+            if check_next_err(mut s) is .Some(e) { return .Err(e) }
+            if s.sha512_data.lookup(k) is .Some(v) { .Ok(v) } else { .Err(Error.NotStubbed) }
+        }
+        res?
+    }
+
+    fn sha512_bytes(data: [u8]) -> Vec<u8> fails { Error } {
+        let k = bytes_to_hex(data)
+        let res: Result<str, Error> = std.sync.Shared.with_mutex(state) { mut s =>
+            if check_next_err(mut s) is .Some(e) { return .Err(e) }
+            if s.sha512_data.lookup(k) is .Some(v) { .Ok(v) } else { .Err(Error.NotStubbed) }
+        }
+        let h = res?
+        hex_to_bytes(h)?
+    }
+
+    fn hmac_sha256_hex(key: [u8], data: [u8]) -> str fails { Error } {
+        let k = memory_key_pair(key, data)
+        let res: Result<str, Error> = std.sync.Shared.with_mutex(state) { mut s =>
+            if check_next_err(mut s) is .Some(e) { return .Err(e) }
+            if s.hmac256_data.lookup(k) is .Some(v) { .Ok(v) } else { .Err(Error.NotStubbed) }
+        }
+        res?
+    }
+
+    fn hmac_sha256_bytes(key: [u8], data: [u8]) -> Vec<u8> fails { Error } {
+        let k = memory_key_pair(key, data)
+        let res: Result<str, Error> = std.sync.Shared.with_mutex(state) { mut s =>
+            if check_next_err(mut s) is .Some(e) { return .Err(e) }
+            if s.hmac256_data.lookup(k) is .Some(v) { .Ok(v) } else { .Err(Error.NotStubbed) }
+        }
+        let h = res?
+        hex_to_bytes(h)?
+    }
+
+    fn hmac_sha512_hex(key: [u8], data: [u8]) -> str fails { Error } {
+        let k = memory_key_pair(key, data)
+        let res: Result<str, Error> = std.sync.Shared.with_mutex(state) { mut s =>
+            if check_next_err(mut s) is .Some(e) { return .Err(e) }
+            if s.hmac512_data.lookup(k) is .Some(v) { .Ok(v) } else { .Err(Error.NotStubbed) }
+        }
+        res?
+    }
+
+    fn hmac_sha512_bytes(key: [u8], data: [u8]) -> Vec<u8> fails { Error } {
+        let k = memory_key_pair(key, data)
+        let res: Result<str, Error> = std.sync.Shared.with_mutex(state) { mut s =>
+            if check_next_err(mut s) is .Some(e) { return .Err(e) }
+            if s.hmac512_data.lookup(k) is .Some(v) { .Ok(v) } else { .Err(Error.NotStubbed) }
+        }
+        let h = res?
+        hex_to_bytes(h)?
+    }
+
+    fn sha256_file(path: str) -> str fails { Error } {
+        let res: Result<str, Error> = std.sync.Shared.with_mutex(state) { mut s =>
+            if check_next_err(mut s) is .Some(e) { return .Err(e) }
+            if s.sha256_files.lookup(path) is .Some(v) { .Ok(v) } else { .Err(Error.NotStubbed) }
+        }
+        res?
+    }
+
+    fn sha512_file(path: str) -> str fails { Error } {
+        let res: Result<str, Error> = std.sync.Shared.with_mutex(state) { mut s =>
+            if check_next_err(mut s) is .Some(e) { return .Err(e) }
+            if s.sha512_files.lookup(path) is .Some(v) { .Ok(v) } else { .Err(Error.NotStubbed) }
+        }
+        res?
+    }
+
+    fn random_bytes(len: u64) -> Vec<u8> fails { Error } {
+        let res: Result<Vec<u8>, Error> = std.sync.Shared.with_mutex(state) { mut s =>
+            if check_next_err(mut s) is .Some(e) { return .Err(e) }
+            let out = Vec.with_capacity<u8>(len)
+            if s.random_stream.is_empty() {
+                for i in 0..len {
+                    let b = ((s.random_cursor + i) & 255u64).to_u8()
+                    out.push(b)
+                }
+                s.random_cursor += len
+                return .Ok(out)
+            }
+            let stream_len = s.random_stream.len()
+            for i in 0..len {
+                let idx = (s.random_cursor + i) % stream_len
+                out.push(s.random_stream[idx])
+            }
+            s.random_cursor += len
+            .Ok(out)
+        }
+        res?
+    }
+
+    fn set_sha256(data: [u8], hex_digest: str) {
+        let k = bytes_to_hex(data)
+        std.sync.Shared.with_mutex(state) { mut s =>
+            s.sha256_data.insert(k, std.text.ascii_lower_str(hex_digest))
+        }
+    }
+
+    fn set_sha512(data: [u8], hex_digest: str) {
+        let k = bytes_to_hex(data)
+        std.sync.Shared.with_mutex(state) { mut s =>
+            s.sha512_data.insert(k, std.text.ascii_lower_str(hex_digest))
+        }
+    }
+
+    fn set_hmac_sha256(key: [u8], data: [u8], hex_digest: str) {
+        let k = memory_key_pair(key, data)
+        std.sync.Shared.with_mutex(state) { mut s =>
+            s.hmac256_data.insert(k, std.text.ascii_lower_str(hex_digest))
+        }
+    }
+
+    fn set_hmac_sha512(key: [u8], data: [u8], hex_digest: str) {
+        let k = memory_key_pair(key, data)
+        std.sync.Shared.with_mutex(state) { mut s =>
+            s.hmac512_data.insert(k, std.text.ascii_lower_str(hex_digest))
+        }
+    }
+
+    fn set_file_sha256(path: str, hex_digest: str) {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            s.sha256_files.insert(path.clone(), std.text.ascii_lower_str(hex_digest))
+        }
+    }
+
+    fn set_file_sha512(path: str, hex_digest: str) {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            s.sha512_files.insert(path.clone(), std.text.ascii_lower_str(hex_digest))
+        }
+    }
+
+    fn set_random_bytes(bytes: [u8]) {
+        let owned = bytes.to_vec()
+        std.sync.Shared.with_mutex(state) { mut s =>
+            s.random_stream = owned
+            s.random_cursor = 0
+        }
+    }
+
+    fn fail_next(err: Error) {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            s.next_error = .Some(err)
+        }
+    }
+
+    fn call_count() -> u64 {
+        std.sync.Shared.with_mutex(state) { mut s => s.calls }
+    }
+}
+
+pub fn Memory.set_sha256(data: [u8], hex_digest: str) needs { MemoryControl } {
+    MemoryControl.set_sha256(data, hex_digest)
+}
+
+pub fn Memory.set_sha512(data: [u8], hex_digest: str) needs { MemoryControl } {
+    MemoryControl.set_sha512(data, hex_digest)
+}
+
+pub fn Memory.set_hmac_sha256(key: [u8], data: [u8], hex_digest: str) needs { MemoryControl } {
+    MemoryControl.set_hmac_sha256(key, data, hex_digest)
+}
+
+pub fn Memory.set_hmac_sha512(key: [u8], data: [u8], hex_digest: str) needs { MemoryControl } {
+    MemoryControl.set_hmac_sha512(key, data, hex_digest)
+}
+
+pub fn Memory.set_file_sha256(path: str, hex_digest: str) needs { MemoryControl } {
+    MemoryControl.set_file_sha256(path, hex_digest)
+}
+
+pub fn Memory.set_file_sha512(path: str, hex_digest: str) needs { MemoryControl } {
+    MemoryControl.set_file_sha512(path, hex_digest)
+}
+
+pub fn Memory.set_random_bytes(bytes: [u8]) needs { MemoryControl } {
+    MemoryControl.set_random_bytes(bytes)
+}
+
+pub fn Memory.fail_next(err: Error) needs { MemoryControl } {
+    MemoryControl.fail_next(err)
+}
+
+pub fn Memory.call_count() -> u64 needs { MemoryControl } {
+    MemoryControl.call_count()
+}
