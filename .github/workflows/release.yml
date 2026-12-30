@@ -40,7 +40,5 @@ jobs:
       release_tag: ${{ inputs.tag || '' }}
       include_windows: ${{ github.event_name != 'workflow_dispatch' || inputs.include_windows }}
       include_linux: ${{ github.event_name != 'workflow_dispatch' || inputs.include_linux }}
-      # Temporarily false on tag push during GitHub Actions macOS arm64 runner incident (tracked in issue #4);
-      # re-enable once incident resolves and backfill v0.1.0 via workflow_dispatch.
-      include_macos: ${{ github.event_name == 'workflow_dispatch' && inputs.include_macos }}
+      include_macos: ${{ github.event_name != 'workflow_dispatch' || inputs.include_macos }}
       macos_runner: "macos-15"
