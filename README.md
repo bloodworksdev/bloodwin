@@ -4,6 +4,7 @@
 [![CI](https://github.com/bloodworksdev/bloodwin/actions/workflows/ci.yml/badge.svg)](https://github.com/bloodworksdev/bloodwin/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/bloodworksdev/bloodwin)](https://github.com/bloodworksdev/bloodwin/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![BloodPkg](https://bloodpkg.org/badge/bloodworksdev/bloodwin.svg)](https://bloodpkg.org/pkg/bloodworksdev/bloodwin/)
 
 Cross-platform (Windows-first) **toolchain manager, SHA-256 verified updater, migration assistant, environment doctor, and reusable OS-native Windows packages** written in [Blood](https://github.com/anomalyco/blood) (`v0.0.28`, MIT).
 
